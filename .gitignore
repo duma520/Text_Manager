@@ -6,6 +6,8 @@ build/
 *.dist/
 *.spec.bak
 output/
+# 旧的 Nuitka 输出目录（与主程序同名的文件夹，旧版本编译残留）
+Text_Manager/
 
 # ---- Python 缓存 ----
 __pycache__/
