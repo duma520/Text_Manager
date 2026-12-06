@@ -56,7 +56,7 @@
 
 **第 1 步：启动程序**
 
-下载 Release 里的 `Text_Manager-v8.4.1-win64.zip`，解压到任意一个你找得到的地方（比如 `D:\我的软件\文本管理`），双击里面的 `Text_Manager.exe`。
+下载 Release 里的 `Text_Manager-v8.4.1-win64.zip`，解压到任意一个你找得到的地方（比如「文档」下自建一个文件夹，注意避开系统目录），双击里面的 `Text_Manager.exe`。
 
 > ⚠️ 不要只把 exe 拖到桌面上，它旁边那些 dll 和文件夹是它的零件，必须整个文件夹一起放着。
 
