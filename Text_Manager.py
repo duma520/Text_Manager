@@ -36,8 +36,8 @@ from PySide6.QtGui import QFont, QIcon, QTextCursor, QKeySequence, QPainter, QCo
 
 class ProjectInfo:
     """项目信息元数据（集中管理所有项目相关信息）"""
-    VERSION = "8.4.1"
-    BUILD_DATE = "2026-12-06"
+    VERSION = "8.5.0"
+    BUILD_DATE = "2026-12-07"
     # BUILD_DATE = datetime.now().strftime("%Y-%m-%d")  # 修改为动态获取当前日期
     AUTHOR = "杜玛"
     LICENSE = "AGPL-3.0"
@@ -3914,7 +3914,10 @@ class TextManager(QMainWindow):
         templates = [t[0] for t in self.cursor.fetchall()]
         
         if not templates:
-            QMessageBox.information(self, '提示', '没有可用模板')
+            QMessageBox.information(
+                self, '提示',
+                '还没有任何模板。\n\n请先用「编辑 → 管理模板」新建一个。'
+            )
             return
             
         template_name, ok = QInputDialog.getItem(
@@ -3933,14 +3936,287 @@ class TextManager(QMainWindow):
                 return
             content = row[0] or ''
             # v8.3.0：两种编辑器都要写入，否则即见即所得模式下插入后什么也看不到
-            self.content_input.insertPlainText(content)
+            # v8.5.0：纯文本编辑器原来是插在光标处，而富文本编辑器是追加到末尾，
+            #         两个编辑器行为不一致；统一改为都追加到末尾。
+            try:
+                plain_cursor = self.content_input.textCursor()
+                plain_cursor.movePosition(QTextCursor.MoveOperation.End)
+                self.content_input.setTextCursor(plain_cursor)
+                self.content_input.insertPlainText(content)
+            except Exception:
+                import traceback
+                traceback.print_exc()
             try:
                 cursor = self.wysiwyg_editor.textCursor()
                 cursor.movePosition(QTextCursor.MoveOperation.End)
                 cursor.insertText(content)
             except Exception:
-                pass
+                import traceback
+                traceback.print_exc()
             self.show_status_message(f'已插入模板: {template_name}', 2000)
+
+    # ==================== 模板管理（v8.5.0） ====================
+    # 老版本只有「插入模板」，却没有建模板的入口，templates 表永远是空的，
+    # 这个功能等于完全不可用。下面补齐增删改查。
+
+    def manage_templates(self):
+        """模板管理对话框（v8.5.0）"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("模板管理")
+        dialog.setStyleSheet('')  # 使用默认风格
+        dialog.resize(760, 480)
+
+        layout = QVBoxLayout()
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # 左侧：模板列表 + 操作按钮
+        left = QWidget()
+        left_layout = QVBoxLayout()
+        left_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.template_list = QListWidget()
+        self.template_list.currentItemChanged.connect(self.preview_template)
+        left_layout.addWidget(self.template_list)
+
+        btn_layout = QHBoxLayout()
+
+        new_btn = QPushButton("新建")
+        new_btn.clicked.connect(self.add_template)
+        btn_layout.addWidget(new_btn)
+
+        edit_btn = QPushButton("编辑")
+        edit_btn.clicked.connect(self.edit_template)
+        btn_layout.addWidget(edit_btn)
+
+        del_btn = QPushButton("删除")
+        del_btn.clicked.connect(self.delete_template)
+        btn_layout.addWidget(del_btn)
+
+        left_layout.addLayout(btn_layout)
+        left.setLayout(left_layout)
+
+        # 右侧：内容预览
+        self.template_preview = QTextEdit()
+        self.template_preview.setReadOnly(True)
+        self.template_preview.setPlaceholderText("选中左侧的模板即可预览内容")
+
+        splitter.addWidget(left)
+        splitter.addWidget(self.template_preview)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        layout.addWidget(splitter)
+
+        # 确定按钮
+        ok_btn = QPushButton("确定")
+        ok_btn.clicked.connect(dialog.accept)
+        layout.addWidget(ok_btn)
+
+        dialog.setLayout(layout)
+        self.load_template_list()
+        dialog.exec()
+
+    def load_template_list(self):
+        """加载模板列表（v8.5.0）"""
+        if getattr(self, 'template_list', None) is None:
+            return
+        self.template_list.clear()
+        try:
+            self.cursor.execute(
+                'SELECT id, name, LENGTH(content) FROM templates ORDER BY name'
+            )
+            rows = self.cursor.fetchall()
+        except sqlite3.Error:
+            import traceback
+            traceback.print_exc()
+            return
+
+        for tpl_id, name, size in rows:
+            item = QListWidgetItem(f"{name}  ({size or 0} 字)")
+            item.setData(Qt.ItemDataRole.UserRole, tpl_id)
+            self.template_list.addItem(item)
+
+    def preview_template(self, current=None, previous=None):
+        """预览选中的模板（v8.5.0）"""
+        if getattr(self, 'template_preview', None) is None:
+            return
+        if current is None:
+            self.template_preview.clear()
+            return
+
+        tpl_id = current.data(Qt.ItemDataRole.UserRole)
+        try:
+            self.cursor.execute('SELECT content FROM templates WHERE id = ?', (tpl_id,))
+            row = self.cursor.fetchone()
+        except sqlite3.Error:
+            row = None
+        self.template_preview.setPlainText(row[0] if row else '')
+
+    def _template_edit_dialog(self, title, name='', content=''):
+        """模板名称 + 内容编辑对话框，返回 (name, content)；取消返回 None（v8.5.0）"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setStyleSheet('')
+        dialog.resize(640, 480)
+
+        layout = QVBoxLayout()
+
+        form = QFormLayout()
+        name_edit = QLineEdit(name)
+        name_edit.setPlaceholderText('给模板起个名字，例如「会议纪要」「周报」')
+        form.addRow('模板名称:', name_edit)
+        layout.addLayout(form)
+
+        content_edit = QTextEdit()
+        content_edit.setAcceptRichText(False)
+        content_edit.setPlainText(content)
+        content_edit.setPlaceholderText(
+            '模板正文（纯文本）。插入模板时会把这段内容追加到当前编辑器的末尾。'
+        )
+        layout.addWidget(content_edit)
+
+        button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        button_box.accepted.connect(dialog.accept)
+        button_box.rejected.connect(dialog.reject)
+        layout.addWidget(button_box)
+
+        dialog.setLayout(layout)
+        name_edit.setFocus()
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+
+        new_name = name_edit.text().strip()
+        new_content = content_edit.toPlainText()
+
+        if not new_name:
+            QMessageBox.warning(self, '提示', '模板名称不能为空')
+            return None
+        if not new_content.strip():
+            QMessageBox.warning(self, '提示', '模板内容不能为空')
+            return None
+        if len(new_name) > 100:
+            QMessageBox.warning(self, '提示', '模板名称最多 100 个字')
+            return None
+
+        return new_name, new_content
+
+    def add_template(self):
+        """新建模板（v8.5.0）"""
+        result = self._template_edit_dialog('新建模板')
+        if not result:
+            return
+        name, content = result
+
+        try:
+            self.cursor.execute('SELECT id FROM templates WHERE name = ?', (name,))
+            if self.cursor.fetchone():
+                QMessageBox.warning(
+                    self, '提示', f'已存在同名模板「{name}」，请换一个名字'
+                )
+                return
+
+            self.cursor.execute(
+                'INSERT INTO templates (name, content) VALUES (?, ?)',
+                (name, content)
+            )
+            self.conn.commit()
+            self.load_template_list()
+            self.show_status_message(f'模板已创建: {name}', 2000)
+        except sqlite3.Error:
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, '错误', '创建模板失败，详见 logs/crash.log')
+
+    def edit_template(self):
+        """编辑选中的模板（v8.5.0）"""
+        if getattr(self, 'template_list', None) is None:
+            return
+
+        item = self.template_list.currentItem()
+        if item is None:
+            QMessageBox.information(self, '提示', '请先选中要编辑的模板')
+            return
+
+        tpl_id = item.data(Qt.ItemDataRole.UserRole)
+
+        try:
+            self.cursor.execute(
+                'SELECT name, content FROM templates WHERE id = ?', (tpl_id,)
+            )
+            row = self.cursor.fetchone()
+        except sqlite3.Error:
+            row = None
+
+        if not row:
+            QMessageBox.warning(self, '提示', '模板不存在，可能已被删除')
+            self.load_template_list()
+            return
+
+        old_name = row[0] or ''
+        old_content = row[1] or ''
+
+        result = self._template_edit_dialog('编辑模板', old_name, old_content)
+        if not result:
+            return
+        new_name, new_content = result
+
+        try:
+            self.cursor.execute(
+                'SELECT id FROM templates WHERE name = ? AND id != ?',
+                (new_name, tpl_id)
+            )
+            if self.cursor.fetchone():
+                QMessageBox.warning(
+                    self, '提示', f'已存在同名模板「{new_name}」，请换一个名字'
+                )
+                return
+
+            self.cursor.execute(
+                'UPDATE templates SET name = ?, content = ? WHERE id = ?',
+                (new_name, new_content, tpl_id)
+            )
+            self.conn.commit()
+            self.load_template_list()
+            self.show_status_message(f'模板已更新: {new_name}', 2000)
+        except sqlite3.Error:
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, '错误', '更新模板失败，详见 logs/crash.log')
+
+    def delete_template(self):
+        """删除选中的模板（v8.5.0）"""
+        if getattr(self, 'template_list', None) is None:
+            return
+
+        item = self.template_list.currentItem()
+        if item is None:
+            QMessageBox.information(self, '提示', '请先选中要删除的模板')
+            return
+
+        tpl_id = item.data(Qt.ItemDataRole.UserRole)
+        name = item.text().split('  (')[0]
+
+        reply = QMessageBox.question(
+            self, '确认删除', f'确定要删除模板「{name}」吗？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            self.cursor.execute('DELETE FROM templates WHERE id = ?', (tpl_id,))
+            self.conn.commit()
+            self.load_template_list()
+            self.template_preview.clear()
+            self.show_status_message(f'模板已删除: {name}', 2000)
+        except sqlite3.Error:
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, '错误', '删除模板失败，详见 logs/crash.log')
 
     def add_category(self):
         """添加新分类"""
@@ -4263,6 +4539,10 @@ class TextManager(QMainWindow):
         template_action = QAction('插入模板', self)
         template_action.triggered.connect(self.insert_template)
         edit_menu.addAction(template_action)
+
+        manage_templates_action = QAction('管理模板', self)
+        manage_templates_action.triggered.connect(self.manage_templates)
+        edit_menu.addAction(manage_templates_action)
         
         shortcuts_action = QAction('快捷键设置', self)
         shortcuts_action.triggered.connect(self.configure_shortcuts)
