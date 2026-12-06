@@ -18,11 +18,14 @@ __pycache__/
 *.log
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 *.session
 *_settings.json
 settings.json
+settings/
 config.json
 last_config.txt
 recent_orders.json
@@ -33,6 +36,11 @@ temp/
 temp_file/
 backups/
 thumbs/
+
+# ---- 本地备份快照（回滚用，不入库）----
+_backup_before_*.py
+*.bak
+*.backup
 
 # ---- 版本归档与发布工作目录 ----
 version/

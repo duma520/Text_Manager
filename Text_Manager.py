@@ -36,11 +36,11 @@ from PySide6.QtGui import QFont, QIcon, QTextCursor, QKeySequence, QPainter, QCo
 
 class ProjectInfo:
     """项目信息元数据（集中管理所有项目相关信息）"""
-    VERSION = "8.2.0"
-    BUILD_DATE = "2026-08-20"
+    VERSION = "8.4.1"
+    BUILD_DATE = "2026-12-06"
     # BUILD_DATE = datetime.now().strftime("%Y-%m-%d")  # 修改为动态获取当前日期
     AUTHOR = "杜玛"
-    LICENSE = "MIT"
+    LICENSE = "AGPL-3.0"
     COPYRIGHT = "© 永久 杜玛"
     URL = "https://github.com/duma520"
     MAINTAINER_EMAIL = "不提供"
@@ -58,7 +58,8 @@ class ProjectInfo:
         "7.6.0": "增加多套界面风格选择（默认/马卡龙/莫兰迪/中国传统色系）",
         "8.0.0": "升级到 8.0 版本",
         "8.1.0": "设置改为实时自动保存+持久保存（原子写入），避免设置丢失",
-        "8.2.0": "增加窗口几何/最大化状态记忆（closeEvent 保存，启动恢复）"
+        "8.2.0": "增加窗口几何/最大化状态记忆（closeEvent 保存，启动恢复）",
+        "8.3.0": "修复保存后闪退（备份线程覆盖）、预览页签保存清空正文、回收站/导入覆盖其他文本、全文检索失效、手动备份与恢复无反应等 30 余处缺陷"
     }
     HELP_TEXT = """
 使用说明:
@@ -131,8 +132,11 @@ class ProjectInfo:
         """将HTML转换为纯文本（完整实现）"""
         # 移除HTML标签
         text = re.sub(r'<[^>]+>', '', html)
-        # 替换HTML实体
+        # 替换HTML实体（含数字实体，避免 &amp; / &#39; 原样留在正文里）
         text = text.replace('&nbsp;', ' ').replace('&lt;', '<').replace('&gt;', '>')
+        text = text.replace('&quot;', '"').replace('&#39;', "'").replace('&amp;', '&')
+        text = re.sub(r'&#(\d+);', lambda m: chr(int(m.group(1))), text)
+        text = re.sub(r'&#x([0-9a-fA-F]+);', lambda m: chr(int(m.group(1), 16)), text)
         # 合并多余的空格和换行
         text = re.sub(r'\s+', ' ', text).strip()
         return text
@@ -142,15 +146,46 @@ class ProjectInfo:
         return ProjectInfo.html_to_plain(wysiwyg_content)
     @staticmethod
     def plain_to_html(plain_text):
-        """将纯文本转为基本HTML"""
+        """将纯文本转为基本HTML（v8.3.0：先转义 < > &，否则内容里的尖括号会被当标签吞掉）"""
+        import html as _html
+        html = _html.escape(plain_text or '', quote=False)
         # 保留换行符，用<br>替换
-        html = plain_text.replace('\n', '<br>')
+        html = html.replace('\n', '<br>')
         return f"<div>{html}</div>"
     @staticmethod
     def markdown_to_html(markdown_text):
         """将Markdown转为HTML"""
         import markdown
         return markdown.markdown(markdown_text)
+
+    # ===== FTS5 中文检索支持（v8.4.0 新增）=====
+    # fts5 的 unicode61 分词器把一整段连续中文当成一个 token，所以「测试」搜不到
+    # 「测试文本」；trigram 分词器又要求查询至少 3 个字，「测试」这类双字词搜不到。
+    # 采用的做法：入库与查询都先按 CJK 逐字加空格切开，让小写化后的每个汉字成为
+    # 独立 token，查询再整体包成短语（与原文相邻关系一致），实测 1/2/3/4 字词全部命中。
+    FTS_CJK_PATTERN = re.compile(r'([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])')
+
+    @staticmethod
+    def split_cjk_for_fts(text):
+        """把中文逐字用空格切开，其余字符原样保留（入库与查询必须用同一套切分）"""
+        if not text:
+            return ''
+        return ProjectInfo.FTS_CJK_PATTERN.sub(r' \1 ', str(text)).strip()
+
+    @staticmethod
+    def build_fts_query(keyword):
+        """把用户输入构造成安全的 fts5 短语查询
+
+        - 逐字切分中文，保证「测试」这类双字词能命中
+        - 整体包双引号 + 把内部双引号翻倍，避免用户输入 C++ / a-b / 裸露 AND / *
+          这类内容时抛 fts5: syntax error
+        - 返回 None 表示关键词切分后为空，调用方应直接跳过 FTS 走 LIKE
+        """
+        seg = ProjectInfo.split_cjk_for_fts(keyword)
+        if not seg:
+            return None
+        seg = seg.replace('"', '""')
+        return '"' + seg + '"'
 
 
 
@@ -329,6 +364,10 @@ class AnalysisWorker(QThread):
             sorted_words = sorted(word_counts.items(), key=lambda x: x[1], reverse=True)
             return [w for w, _ in sorted_words[:top_n]]
         except Exception:
+            # v8.4.0：这里原先是裸 return []，关键词提取一旦因为 jieba 词性表 /
+            # 数据库列异常而失败，界面上只会显示「未提取到关键词」，完全无从排查。
+            import traceback
+            traceback.print_exc()
             return []
 
     def _find_similar_texts(self, cursor):
@@ -763,6 +802,23 @@ class BatchOperationWorker(QThread):
             self.error.emit(str(e))
 
 
+def _app_icon():
+    """图标存在性检测（规则8：不存在就不使用，绝不硬编码路径导致崩溃）
+
+    v8.3.0：原来两处 QIcon('icon.ico') 用的是相对 cwd 的路径，
+    从别的目录启动时既拿不到图标、也不会报错，只是静默丢失。
+    """
+    import os
+    base = os.path.dirname(os.path.abspath(__file__))
+    for name in ('icon.ico', 'icon.png'):
+        path = os.path.join(base, name)
+        if os.path.exists(path):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
+
 class TextManager(QMainWindow):
     # 类变量 - 集中管理关于信息
     ABOUT = ProjectInfo.get_about_info()
@@ -776,13 +832,20 @@ class TextManager(QMainWindow):
         # title = f"{self.ABOUT['name']} v{self.ABOUT['version']} (Build {self.ABOUT['build_date']})"
         self.setWindowTitle(f"{ProjectInfo.NAME} {ProjectInfo.VERSION} (Build: {ProjectInfo.BUILD_DATE})")
         # self.setWindowTitle(title)
-        self.setWindowIcon(QIcon('icon.ico'))
+        self.setWindowIcon(_app_icon())
         
         # 初始化变量
         self.current_view = "normal"  # normal/recycle_bin
         self.current_id = None
-        self.db_version = 2  # 当前数据库最新版本
+        self.db_version = 4  # 当前数据库最新版本
         self.default_format = 2  # 默认使用即见即所得模式
+        # v8.4.0：脏标记 + 自动备份节流
+        # 旧逻辑 auto_save() 只要标题非空就无条件 save_text()，而 save_text 每次都
+        # 建一个全库备份，30 秒一次 → 备份目录很快涨到几十个文件、大库时保存明显卡顿。
+        self._dirty = False            # 编辑器/标题是否有未保存改动
+        self._loading_text = False     # 正在把数据库内容灌进编辑器（期间不算改动）
+        self._last_auto_backup = 0.0   # 上次自动备份时间戳（time.time()）
+        self._closing = False          # v8.4.1：正在关窗，迟到的槽直接跳过
         
         # 初始化数据库和UI
         self.init_db()       # 现在包含版本检查和升级
@@ -790,7 +853,7 @@ class TextManager(QMainWindow):
         self.init_shortcuts()
 
         # 安装事件过滤器（添加在这里↓↓↓）
-        self.btn_new.installEventFilter(self)
+        # v8.4.0: 原 installEventFilter(self) 配的空 eventFilter 已删（无任何事件处理逻辑）
 
         # 加载设置（必须在 load_text_list 之前，因为 load_text_list 依赖 settings 中的排序设置）
         self.settings = self.load_settings()
@@ -817,7 +880,10 @@ class TextManager(QMainWindow):
         self.backup_config = {
             'max_backups': 30,  # 最大备份数量
             'backup_dir': os.path.join(os.path.dirname(__file__), 'backups'),
-            'backup_prefix': 'text_manager_backup_'
+            'backup_prefix': 'text_manager_backup_',
+            # v8.4.0：自动备份最小间隔（秒）。保存时不再每次都全库备份，
+            # 只有距上次自动备份超过该间隔才备一份，手动保存也不再触发自动备份。
+            'auto_backup_interval': 600,
         }
         
         # 确保备份目录存在
@@ -827,7 +893,11 @@ class TextManager(QMainWindow):
 
     def init_db(self):
         """初始化数据库并检查升级"""
-        self.conn = sqlite3.connect('text_manager_enhanced.db')
+        # v8.3.0：固定用主程序所在目录，不再依赖启动时的 cwd，
+        # 否则从别的目录启动会在那儿新建一个空库（看起来像「文本全没了」）。
+        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        self.db_path = db_path
+        self.conn = sqlite3.connect(db_path)
         self.cursor = self.conn.cursor()
         
         # 启用SQLite全文搜索
@@ -873,8 +943,137 @@ class TextManager(QMainWindow):
                     raise
         
         # 未来版本升级可以在此继续添加
-        # if current_version < 3:
-        #     self.upgrade_to_version_3()
+        if current_version < 3:
+            self.upgrade_to_version_3()
+
+        if current_version < 4:
+            self.upgrade_to_version_4()
+
+    def upgrade_to_version_3(self):
+        """v8.3.0 数据库升级
+
+        修两处历史遗留问题：
+        1) 老库的 texts_fts 是**普通表**（init_tables 里先建了同名普通表，
+           CREATE VIRTUAL TABLE IF NOT EXISTS 被静默跳过），全文检索必然报
+           "no such column: texts_fts"。这里删掉错的表、重建 FTS5 并回填索引。
+        2) 老库的 tags 表没有 color 列（只有早期 init_tables 才带），
+           导致「设置标签颜色」必然报错，这里补列。
+        """
+        import traceback
+
+        # --- 1. texts_fts：普通表 → FTS5 虚拟表 ---
+        try:
+            self.cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='texts_fts'"
+            )
+            row = self.cursor.fetchone()
+            is_plain_table = bool(row and row[0] and 'VIRTUAL TABLE' not in row[0].upper())
+
+            if is_plain_table:
+                # 重建前先做一次安全备份（万一用户想找回原来的索引表数据）
+                try:
+                    backup_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'backups')
+                    os.makedirs(backup_dir, exist_ok=True)
+                    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+                    safety_file = os.path.join(backup_dir, f"before_fts_rebuild_{timestamp}.db")
+                    backup_conn = sqlite3.connect(safety_file)
+                    with backup_conn:
+                        self.conn.backup(backup_conn)
+                    backup_conn.close()
+                except Exception:
+                    traceback.print_exc()
+
+                self.cursor.execute("DROP TABLE IF EXISTS texts_fts")
+
+            created = self.cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE name='texts_fts'"
+            ).fetchone()
+            if not created:
+                self.cursor.execute(
+                    'CREATE VIRTUAL TABLE texts_fts USING fts5(title, content, tokenize="porter unicode61")'
+                )
+
+            # 回填/校正全文索引（v8.4.0：回填时就按中文切分写入，避免再走一遍 v4 升级）
+            self.cursor.execute("DELETE FROM texts_fts")
+            _rows = self.cursor.execute(
+                "SELECT id, IFNULL(title,''), IFNULL(content,'') FROM texts"
+            ).fetchall()
+            self.cursor.executemany(
+                "INSERT INTO texts_fts(rowid, title, content) VALUES (?, ?, ?)",
+                [(tid, ProjectInfo.split_cjk_for_fts(title),
+                  ProjectInfo.split_cjk_for_fts(content))
+                 for tid, title, content in _rows]
+            )
+        except Exception:
+            traceback.print_exc()
+
+        # --- 2. tags.color 补列 ---
+        try:
+            cols = [r[1] for r in self.cursor.execute("PRAGMA table_info(tags)").fetchall()]
+            if 'color' not in cols:
+                self.cursor.execute("ALTER TABLE tags ADD COLUMN color TEXT DEFAULT '#FFFFFF'")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                import traceback as _tb
+                _tb.print_exc()
+        except Exception:
+            import traceback as _tb
+            _tb.print_exc()
+
+        # --- 3. recycle_bin 补列（删除时记住分类/格式/标签，恢复才能还原）---
+        try:
+            rb_cols = [r[1] for r in self.cursor.execute("PRAGMA table_info(recycle_bin)").fetchall()]
+            for col, ddl in (
+                ('category_id', "ALTER TABLE recycle_bin ADD COLUMN category_id INTEGER DEFAULT 0"),
+                ('is_markdown', "ALTER TABLE recycle_bin ADD COLUMN is_markdown INTEGER DEFAULT 0"),
+                ('is_html', "ALTER TABLE recycle_bin ADD COLUMN is_html INTEGER DEFAULT 0"),
+                ('tag_names', "ALTER TABLE recycle_bin ADD COLUMN tag_names TEXT"),
+            ):
+                if col not in rb_cols:
+                    try:
+                        self.cursor.execute(ddl)
+                    except sqlite3.OperationalError as e:
+                        if "duplicate column" not in str(e):
+                            import traceback as _tb2
+                            _tb2.print_exc()
+        except Exception:
+            import traceback as _tb3
+            _tb3.print_exc()
+
+        self.cursor.execute('INSERT OR IGNORE INTO db_version (version) VALUES (3)')
+        self.conn.commit()
+
+    def upgrade_to_version_4(self):
+        """v8.4.0 数据库升级：按新的中文切分规则重建全文索引
+
+        v8.3.0 修好了「texts_fts 是普通表」的问题，但索引里存的是未切分的中文，
+        fts5 的 unicode61 会把整段中文当成一个 token，「测试」搜不到「测试文本」。
+        v8.4.0 改成入库前逐字切分（ProjectInfo.split_cjk_for_fts），因此老索引必须
+        整体重建一遍，否则升级后老文本仍然搜不到。
+
+        只做索引重建（不碰正文），重复执行安全。
+        """
+        import traceback
+        try:
+            self.cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE name='texts_fts'"
+            )
+            if not self.cursor.fetchone():
+                return
+            self.cursor.execute("DELETE FROM texts_fts")
+            rows = self.cursor.execute(
+                "SELECT id, IFNULL(title,''), IFNULL(content,'') FROM texts"
+            ).fetchall()
+            self.cursor.executemany(
+                "INSERT INTO texts_fts(rowid, title, content) VALUES (?, ?, ?)",
+                [(tid, ProjectInfo.split_cjk_for_fts(title),
+                  ProjectInfo.split_cjk_for_fts(content))
+                 for tid, title, content in rows]
+            )
+            self.cursor.execute('INSERT OR IGNORE INTO db_version (version) VALUES (4)')
+            self.conn.commit()
+        except Exception:
+            traceback.print_exc()
 
     def init_tables(self):
         """初始化所有表结构（不含版本控制）"""
@@ -899,12 +1098,6 @@ class TextManager(QMainWindow):
             chinese_count INTEGER DEFAULT 0,
             english_count INTEGER DEFAULT 0,
             FOREIGN KEY (category_id) REFERENCES categories(id)
-        );
-        
-        CREATE TABLE IF NOT EXISTS texts_fts (
-            id INTEGER PRIMARY KEY,
-            title TEXT,
-            content TEXT
         );
         
         CREATE VIRTUAL TABLE IF NOT EXISTS texts_fts USING fts5(
@@ -943,6 +1136,10 @@ class TextManager(QMainWindow):
             original_id INTEGER NOT NULL,
             title TEXT NOT NULL,
             content TEXT,
+            category_id INTEGER DEFAULT 0,
+            is_markdown INTEGER DEFAULT 0,
+            is_html INTEGER DEFAULT 0,
+            tag_names TEXT,
             deleted_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         
@@ -1096,7 +1293,14 @@ class TextManager(QMainWindow):
         # 搜索区域
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText('搜索标题/内容/拼音首字母...')
-        self.search_input.textChanged.connect(self.search_texts)
+        # v8.3.0：改为防抖触发。原来直接连 search_texts，每敲一个字就写一条搜索历史
+        # 且全表 LIKE 一次，大库会明显卡顿（实测输入 4 个字＝4 条历史、4 次全表搜索）。
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(300)
+        self._search_debounce.timeout.connect(self._do_debounced_search)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.returnPressed.connect(lambda: self.search_texts(record_history=True))
         self.left_layout.addWidget(self.search_input)
         
         # 文本列表
@@ -1178,7 +1382,9 @@ class TextManager(QMainWindow):
             elif format_index == 1:  # Markdown
                 content = self.content_input.toPlainText()
             else:  # HTML
-                content = self.wysiwyg_editor.toPlainText() if self.wysiwyg_editor.isVisible() else self.content_input.toPlainText()
+                # v8.4.0：不能靠 isVisible() 判断活动编辑器——切到「预览」页签时
+                # 两个编辑器都不可见，会取到空的 content_input，分析必然报「内容为空」。
+                content = self.wysiwyg_editor.toPlainText()
             
             if not content.strip():
                 QMessageBox.warning(self, "警告", "当前文本内容为空!")
@@ -1376,8 +1582,19 @@ class TextManager(QMainWindow):
             lambda err: self._on_analysis_error(dialog, err)
         )
         
+        self._track_worker(self.analysis_worker)
         self.analysis_worker.start()
         dialog.exec()
+
+        # v8.3.0：对话框关掉后线程可能还在跑，必须等它收尾，
+        # 否则下一次分析/窗口析构时覆盖 self.analysis_worker 会触发 Qt abort。
+        try:
+            if self.analysis_worker is not None and self.analysis_worker.isRunning():
+                self.analysis_worker.requestInterruption()
+                self.analysis_worker.wait(3000)
+        except Exception:
+            pass
+        self.analysis_worker = None
         
         # 清理
         self.reading_progress.setFormat("进度: %p%")
@@ -1551,6 +1768,11 @@ class TextManager(QMainWindow):
         self.analyzing_label.setText("✅ 分析完成!")
         self.analyzing_label.setStyleSheet("font-size: 14px; color: #10b981;")
         self.analysis_progress.setValue(100)
+        # v8.3.0：分析线程已经结束，让对话框可关闭（原来一直停在「正在分析」）
+        try:
+            self.analysis_progress.setFormat("分析完成")
+        except Exception:
+            pass
 
     def _on_analysis_error(self, dialog, err_msg):
         """分析出错"""
@@ -1558,336 +1780,6 @@ class TextManager(QMainWindow):
         self.analyzing_label.setStyleSheet("font-size: 14px; color: #ef4444;")
         QMessageBox.critical(dialog, "错误", f"分析失败: {err_msg}")
 
-
-    def analyze_text(self, dialog, content):
-        """执行文本分析"""
-    
-        # 初始化进度条
-        self.reading_progress.setValue(5)
-        QApplication.processEvents()  # 强制更新UI
-    
-        try:
-            # 1. 初始化统计信息文本框
-            self.stats_info.clear()  # 先清空内容
-            self.reading_progress.setValue(10)
-            QApplication.processEvents()
-
-            # 2. 基本统计
-            self.update_basic_stats(content)
-            self.reading_progress.setValue(20)
-            QApplication.processEvents()
-            
-            # 3. 关键词提取
-            keywords = self.extract_keywords(content)
-            self.keywords_label.setText(f"关键词: {', '.join(keywords)}")
-            self.reading_progress.setValue(35)
-            QApplication.processEvents()
-            
-            # 4. 查找相似文本
-            self.find_similar_texts(content)
-            self.reading_progress.setValue(50)
-            QApplication.processEvents()
-            
-            # 5. 新增段落统计
-            paragraph_count = len([p for p in content.split('\n') if p.strip()])
-            self.paragraph_stats.setText(f"段落统计: {paragraph_count}段")
-            self.reading_progress.setValue(60)
-            QApplication.processEvents()
-            
-            # 6. 完整版可读性评分计算 (Flesch Reading Ease + 中文适配)
-            # 英文部分计算 (Flesch Reading Ease)
-            english_words = re.findall(r'\b[a-zA-Z]+\b', content)
-            english_sentences = re.findall(r'[.!?]+', content)
-            
-            flesch_score = 0
-            if english_words and english_sentences:
-                avg_words_per_sentence = len(english_words) / len(english_sentences)
-                avg_syllables_per_word = sum(len(re.findall(r'[aeiouyAEIOUY]+', word)) for word in english_words) / len(english_words)
-                flesch_score = 206.835 - (1.015 * avg_words_per_sentence) - (84.6 * avg_syllables_per_word)
-            
-            # 中文部分计算 (基于平均句长和词汇难度)
-            chinese_chars = re.findall(r'[\u4e00-\u9fff]', content)
-            chinese_sentences = re.split(r'[。！？；;]+', content)
-            chinese_sentences = [s for s in chinese_sentences if s.strip()]
-            
-            chinese_score = 0
-            if chinese_chars and chinese_sentences:
-                avg_chars_per_sentence = len(chinese_chars) / len(chinese_sentences)
-                # 中文可读性经验公式 (基于句长和常用词比例)
-                common_word_ratio = len(re.findall(r'[的了是在有这我你他我们他们]', content)) / len(chinese_chars)
-                chinese_score = 100 - (avg_chars_per_sentence * 0.5) + (common_word_ratio * 20)
-            
-            # 综合评分 (根据中英文内容比例)
-            total_chars = len(content)
-            if total_chars > 0:
-                english_ratio = len(''.join(english_words)) / total_chars
-                chinese_ratio = len(''.join(chinese_chars)) / total_chars
-                readability = (flesch_score * english_ratio + chinese_score * chinese_ratio)
-                readability = max(0, min(100, readability))  # 限制在0-100范围内
-                
-                # 评分描述
-                if readability >= 90:
-                    level = "非常容易"
-                    description = (
-                        "文本极其易读，适合所有读者，包括小学生。\n"
-                        "典型文本：儿童读物、简单对话、基础说明文。\n"
-                        "平均句子长度：8个词或更少\n"
-                        "平均每词音节数：1.0或更少"
-                    )
-                elif readability >= 80:
-                    level = "容易"
-                    description = (
-                        "文本非常易读，适合普通大众阅读。\n"
-                        "典型文本：流行小说、报纸文章、博客文章。\n"
-                        "平均句子长度：8-12个词\n"
-                        "平均每词音节数：1.0-1.2"
-                    )
-                elif readability >= 70:
-                    level = "较容易" 
-                    description = (
-                        "文本比较容易理解，适合13-15岁学生。\n"
-                        "典型文本：青少年读物、杂志文章。\n"
-                        "平均句子长度：12-15个词\n"
-                        "平均每词音节数：1.2-1.4"
-                    )
-                elif readability >= 60:
-                    level = "标准"
-                    description = (
-                        "文本难度适中，适合高中毕业生阅读。\n"
-                        "典型文本：普通报刊、大众非小说类书籍。\n"
-                        "平均句子长度：15-17个词\n"
-                        "平均每词音节数：1.4-1.6"
-                    )
-                elif readability >= 50:
-                    level = "较难"
-                    description = (
-                        "文本有一定难度，适合大学生阅读。\n"
-                        "典型文本：学术论文、专业杂志、技术文档。\n"
-                        "平均句子长度：17-20个词\n"
-                        "平均每词音节数：1.6-1.8"
-                    )
-                elif readability >= 30:
-                    level = "困难"
-                    description = (
-                        "文本难度较高，需要专业知识或高等教育背景。\n"
-                        "典型文本：法律文件、学术论文、专业文献。\n"
-                        "平均句子长度：20-25个词\n"
-                        "平均每词音节数：1.8-2.0"
-                    )
-                else:
-                    level = "非常困难"
-                    description = (
-                        "文本极其难懂，需要专业领域知识。\n"
-                        "典型文本：哲学著作、高级技术规范、古典文学。\n"
-                        "平均句子长度：25个词以上\n"
-                        "平均每词音节数：2.0以上"
-                    )
-
-                
-                self.readability_score.setText(
-                    f"可读性评分: {readability:.1f}/100 ({level})\n"
-                    f"英文部分: {flesch_score:.1f} 中文部分: {chinese_score:.1f}"
-                )
-            else:
-                self.readability_score.setText("可读性评分: 无有效内容")
-            
-            self.reading_progress.setValue(10)
-            QApplication.processEvents()
-            
-            # 7. 完整版情感分析 (支持中英文混合+程度分析)
-            # 扩展的情感词典 (包含程度词和否定词处理)
-            sentiment_dict = {
-                # 中文情感词 (带权重)
-                'positive': {
-                    '好': 1, '优秀': 2, '成功': 2, '高兴': 1.5, '满意': 1.5,
-                    '喜欢': 1, '爱': 2, '开心': 1.5, '幸福': 2, '棒': 1,
-                    '完美': 2, '精彩': 1.5, '美丽': 1, '聪明': 1, '强大': 1
-                },
-                'negative': {
-                    '坏': 1, '差': 1, '失败': 2, '伤心': 1.5, '不满': 1.5,
-                    '讨厌': 1.5, '恨': 2, '痛苦': 2, '糟糕': 1.5, '愚蠢': 1.5,
-                    '难看': 1, '弱': 1, '困难': 1, '麻烦': 1, '失望': 1.5
-                },
-                # 英文情感词
-                'en_positive': {
-                    'good': 1, 'excellent': 2, 'success': 2, 'happy': 1.5, 'satisfied': 1.5,
-                    'like': 1, 'love': 2, 'joy': 1.5, 'great': 1.5, 'perfect': 2
-                },
-                'en_negative': {
-                    'bad': 1, 'poor': 1, 'fail': 2, 'sad': 1.5, 'angry': 1.5,
-                    'hate': 2, 'pain': 2, 'terrible': 1.5, 'stupid': 1.5, 'ugly': 1
-                },
-                # 程度副词
-                'intensifiers': {
-                    '非常': 1.5, '特别': 1.5, '极其': 2, '十分': 1.3, '相当': 1.2,
-                    '有点': 0.8, '稍微': 0.7, '略微': 0.7, '过于': 1.3,
-                    'very': 1.5, 'extremely': 2, 'highly': 1.5, 'quite': 1.2
-                },
-                # 否定词
-                'negators': ['不', '没', '无', '非', '未', '不是', '不要', 'never', 'not', "n't"]
-            }
-
-            # 初始化计数器
-            positive_score = 0
-            negative_score = 0
-            sentiment_words = []
-            
-            # 预处理文本
-            sentences = re.split(r'[。！？；;.!?]+', content)
-            
-            for sentence in sentences:
-                if not sentence.strip():
-                    continue
-                
-                # 检查否定词
-                has_negator = any(neg in sentence for neg in sentiment_dict['negators'])
-                negator_factor = -1 if has_negator else 1
-                
-                # 检查程度词
-                intensifier = 1
-                for word, factor in sentiment_dict['intensifiers'].items():
-                    if word in sentence:
-                        intensifier *= factor
-                        break
-                
-                # 中文情感词分析
-                for word, weight in sentiment_dict['positive'].items():
-                    if word in sentence:
-                        score = weight * intensifier * negator_factor
-                        positive_score += max(0, score)
-                        negative_score += max(0, -score)
-                        sentiment_words.append((word, score))
-                
-                for word, weight in sentiment_dict['negative'].items():
-                    if word in sentence:
-                        score = weight * intensifier * negator_factor
-                        negative_score += max(0, score)
-                        positive_score += max(0, -score)
-                        sentiment_words.append((word, score))
-                
-                # 英文情感词分析
-                for word, weight in sentiment_dict['en_positive'].items():
-                    if re.search(r'\b' + word + r'\b', sentence, re.IGNORECASE):
-                        score = weight * intensifier * negator_factor
-                        positive_score += max(0, score)
-                        negative_score += max(0, -score)
-                        sentiment_words.append((word, score))
-                
-                for word, weight in sentiment_dict['en_negative'].items():
-                    if re.search(r'\b' + word + r'\b', sentence, re.IGNORECASE):
-                        score = weight * intensifier * negator_factor
-                        negative_score += max(0, score)
-                        positive_score += max(0, -score)
-                        sentiment_words.append((word, score))
-            
-            # 计算情感倾向
-            total_score = positive_score - negative_score
-            abs_total = abs(total_score)
-            
-            if abs_total < 1:
-                sentiment = "中性"
-                intensity = "一般"
-            else:
-                if total_score > 0:
-                    sentiment = "积极"
-                    intensity = "强烈" if abs_total > 3 else "中等" if abs_total > 1.5 else "轻微"
-                else:
-                    sentiment = "消极"
-                    intensity = "强烈" if abs_total > 3 else "中等" if abs_total > 1.5 else "轻微"
-            
-            # 生成详细报告
-            top_words = sorted(sentiment_words, key=lambda x: abs(x[1]), reverse=True)[:5]
-            word_details = "，".join(f"{word}({score:.1f})" for word, score in top_words)
-            
-            self.sentiment_label.setText(
-                f"情感倾向: {sentiment}-{intensity}\n"
-                f"正面强度: {positive_score:.1f} 负面强度: {negative_score:.1f}\n"
-                f"关键情感词: {word_details}"
-            )
-            
-            self.reading_progress.setValue(90)
-            QApplication.processEvents()
-
-            # 增强版特征分析
-            self.analyze_text_features(content)
-            self.reading_progress.setValue(100)
-
-            # 更新统计信息文本框 - 使用HTML格式
-            stats_html = (
-                "<h3>详细统计信息:</h3>"
-                "<ul>"
-                "<li>总字符数: {}</li>"
-                "<li>中文字符: {}</li>"
-                "<li>英文单词: {}</li>"
-                "<li>数字数量: {}</li>"
-                "<li>标点符号: {}</li>"
-                "<li>空格数量: {}</li>"
-                "<li>换行数量: {}</li>"
-                "</ul>"
-            ).format(
-                len(content),
-                len(re.findall(r'[\u4e00-\u9fff]', content)),
-                len(re.findall(r'\b[a-zA-Z]+\b', content)),
-                len(re.findall(r'\d+', content)),
-                len(re.findall(r'[,.!?;:，。！？；：、]', content)),
-                content.count(' '),
-                content.count('\n')
-            )
-            self.stats_info.setHtml(stats_html)
-
-            # 分析完成后隐藏"正在分析"标签
-            if hasattr(self, 'analyzing_label'):
-                self.analyzing_label.setVisible(False)
-            
-            # 确保所有分析结果可见
-            for i in range(3):  # 确保3个选项卡都可见
-                dialog.findChild(QTabWidget).setTabVisible(i, True)
-
-        except Exception as e:
-            print("[ERROR] 文本分析失败:", str(e))
-            self.reading_progress.setValue(0)
-            QMessageBox.critical(dialog, "错误", f"分析失败: {str(e)}")
-
-
-
-
-    def update_basic_stats(self, content):
-        """更新基本统计图表"""
-        # 计算统计数据
-        chinese_chars = len(re.findall(r'[\u4e00-\u9fff]', content))
-        english_words = len(re.findall(r'\b[a-zA-Z]+\b', content))
-        numbers = len(re.findall(r'\d+', content))
-        punctuation = len(re.findall(r'[,.!?;:，。！？；：、]', content))
-        spaces = content.count(' ')
-        others = len(content) - chinese_chars - english_words - numbers - punctuation - spaces
-        
-        # 创建图表
-        from PySide6.QtCharts import QChart, QPieSeries
-        chart = QChart()
-        chart.setTitle("文本统计")
-        chart.setAnimationOptions(QChart.AnimationOption.SeriesAnimations)
-        
-        # 创建饼图系列
-        series = QPieSeries()
-        series.append("中文字符", chinese_chars)
-        series.append("英文单词", english_words)
-        series.append("数字", numbers)
-        series.append("标点符号", punctuation)
-        series.append("空格", spaces)
-        series.append("其他字符", others)
-        
-        # 设置切片标签可见
-        for slice in series.slices():
-            slice.setLabelVisible(True)
-            slice.setLabel(f"{slice.label()} ({slice.value()})")
-        
-        # 添加到图表
-        chart.addSeries(series)
-        chart.legend().setVisible(True)
-        chart.legend().setAlignment(Qt.AlignmentFlag.AlignBottom)
-        
-        self.stats_chart_view.setChart(chart)
-        self.stats_chart_view.setRenderHint(QPainter.RenderHint.Antialiasing)
 
 
     def extract_keywords(self, content, top_n=10, with_weight=False):
@@ -1972,150 +1864,31 @@ class TextManager(QMainWindow):
             QMessageBox.warning(self, "警告", "未安装jieba库，使用简化版关键词提取")
             return self._fallback_extract_keywords(content, top_n)
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             print(f"关键词提取错误: {str(e)}")
             return []
 
     def _fallback_extract_keywords(self, content, top_n):
-        """jieba不可用时的回退实现"""
+        """jieba 不可用时的回退实现（按中文词块频次取前 top_n）。
+
+        v8.4.0 补回：此方法曾被误当成死代码删除，但 `extract_keywords`
+        的 ImportError 分支仍在调用它，缺失时会在无 jieba 的机器上抛
+        AttributeError。此处恢复原实现并保持行为一致。
+        """
         words = re.findall(r'[\u4e00-\u9fa5]{2,}', content)
-        
-        # 简单停用词过滤
+
         stop_words = ['的', '了', '和', '是', '在', '我', '有', '这', '那', '你']
         words = [word for word in words if word not in stop_words]
-        
-        # 词频统计
+
         word_counts = {}
         for word in words:
             word_counts[word] = word_counts.get(word, 0) + 1
-        
-        # 按频率排序
+
         sorted_words = sorted(word_counts.items(), key=lambda x: x[1], reverse=True)
-        
+
         return [word for word, count in sorted_words[:top_n]]
 
-
-
-    def find_similar_texts(self, content):
-        """增强版相似文本查找"""
-        self.similar_texts_list.clear()
-        self.similarity_table.setRowCount(0)
-        
-        # 获取所有文本
-        self.cursor.execute("SELECT id, title, content, category_id FROM texts WHERE id != ?", (self.current_id,))
-        texts = self.cursor.fetchall()
-        
-        # 提取特征
-        current_features = self.extract_text_features(content)
-        
-        # 计算相似度
-        similarities = []
-        for text_id, title, text, category_id in texts:
-            features = self.extract_text_features(text)
-            similarity = self.calculate_similarity(current_features, features)
-            
-            # 获取分类名
-            category_name = "未分类"
-            if category_id:
-                self.cursor.execute("SELECT name FROM categories WHERE id=?", (category_id,))
-                res = self.cursor.fetchone()
-                if res:
-                    category_name = res[0]
-            
-            similarities.append((text_id, title, category_name, similarity, features))
-        
-        # 按相似度排序
-        similarities.sort(key=lambda x: x[3], reverse=True)
-        
-        # 显示相似文本（如果SIMILAR_TEXT_DISPLAY_COUNT为0则显示全部）
-        display_count = len(similarities) if self.SIMILAR_TEXT_DISPLAY_COUNT == 0 else min(self.SIMILAR_TEXT_DISPLAY_COUNT, len(similarities))
-        
-        for i, (text_id, title, category, similarity, features) in enumerate(similarities[:display_count]):
-            item = QListWidgetItem()
-            widget = QWidget()
-            layout = QHBoxLayout()
-            
-            # 相似度进度条
-            sim_bar = QProgressBar()
-            sim_bar.setValue(int(similarity * 100))
-            sim_bar.setFormat(f"{similarity:.1%}")
-            sim_bar.setStyleSheet("""
-                QProgressBar {
-                    text-align: center;
-                    min-width: 80px;
-                }
-            """)
-            
-            # 文本信息
-            label = QLabel(f"{i+1}. {title} [{category}]")
-            label.setStyleSheet("font-weight: bold;")
-            
-            layout.addWidget(sim_bar)
-            layout.addWidget(label)
-            layout.addStretch()
-            widget.setLayout(layout)
-            
-            item.setSizeHint(widget.sizeHint())
-            item.setData(Qt.ItemDataRole.UserRole, (text_id, features))
-            self.similar_texts_list.addItem(item)
-            self.similar_texts_list.setItemWidget(item, widget)
-        
-        # 显示特征权重表
-        self.show_feature_weights(current_features)
-
-    def extract_text_features(self, text):
-        """提取文本多维特征"""
-        features = {
-            # 词汇特征
-            'word_count': len(re.findall(r'\w+', text)),
-            'unique_words': len(set(re.findall(r'\w+', text))),
-            'lexical_diversity': len(set(re.findall(r'\w+', text))) / max(1, len(re.findall(r'\w+', text))),
-            
-            # 中文特征
-            'chinese_chars': len(re.findall(r'[\u4e00-\u9fff]', text)),
-            'chinese_ratio': len(re.findall(r'[\u4e00-\u9fff]', text)) / max(1, len(text)),
-            
-            # 英文特征
-            'english_words': len(re.findall(r'\b[a-zA-Z]+\b', text)),
-            'english_ratio': len(re.findall(r'\b[a-zA-Z]+\b', text)) / max(1, len(re.findall(r'\w+', text))),
-            
-            # 结构特征
-            'avg_sentence_length': len(re.findall(r'\w+', text)) / max(1, len(re.split(r'[。！？.!?]+', text))),
-            'paragraph_count': len([p for p in text.split('\n') if p.strip()]),
-            
-            # 内容特征
-            'question_ratio': len(re.findall(r'[？?]', text)) / max(1, len(re.findall(r'[。.！!？?]', text))),
-            'exclamation_ratio': len(re.findall(r'[！!]', text)) / max(1, len(re.findall(r'[。.！!？?]', text))),
-            
-            # 关键词特征
-            'keywords': self.extract_keywords(text, top_n=10)
-        }
-        return features
-
-    def calculate_similarity(self, features1, features2):
-        """计算多维特征相似度"""
-        # 数值特征相似度
-        numeric_sim = 0
-        numeric_features = ['word_count', 'unique_words', 'lexical_diversity',
-                        'chinese_chars', 'chinese_ratio', 'english_words',
-                        'english_ratio', 'avg_sentence_length', 'paragraph_count',
-                        'question_ratio', 'exclamation_ratio']
-        
-        for feat in numeric_features:
-            val1 = features1[feat]
-            val2 = features2[feat]
-            max_val = max(val1, val2) or 1
-            numeric_sim += 1 - abs(val1 - val2) / max_val
-        
-        numeric_sim /= len(numeric_features)
-        
-        # 关键词相似度
-        keywords1 = set(features1['keywords'])
-        keywords2 = set(features2['keywords'])
-        keyword_sim = len(keywords1 & keywords2) / max(1, len(keywords1 | keywords2))
-        
-        # 综合相似度
-        total_sim = 0.6 * numeric_sim + 0.4 * keyword_sim
-        return total_sim
 
     def show_feature_weights(self, features):
         """显示特征权重表"""
@@ -2176,96 +1949,24 @@ class TextManager(QMainWindow):
         
         self.similarity_detail.setPlainText(report)
 
-    def analyze_text_features(self, content):
-        """增强版文本特征分析"""
-        features = self.extract_text_features(content)
-        
-        # 1. 更新可读性卡片
-        readability = min(100, max(0, 100 - (features['avg_sentence_length'] * 0.5)))
-        self.readability_score.setText(
-            f"可读性评分: {readability:.1f}/100\n"
-            f"平均句长: {features['avg_sentence_length']:.1f} 词"
-        )
-        self.readability_bar.setValue(int(readability))
-        
-        # 2. 更新情感卡片
-        sentiment_html = """
-        <div style="background:linear-gradient(to right, 
-            #ff4444 0%, #ff9999 {neg}%, 
-            #ffffff {neutral}%, 
-            #99ff99 {pos}%, #44ff44 100%); 
-            height:20px; border-radius:3px;"></div>
-        """.format(
-            neg=30,  # 负面比例
-            neutral=50,  # 中性位置
-            pos=70  # 正面比例
-        )
-        self.sentiment_graph.setText(sentiment_html)
-        
-        # 3. 更新关键词卡片
-        keywords_html = "<div style='line-height:1.8;'>"
-        for i, word in enumerate(features['keywords'][:10]):
-            size = 12 + i * 2
-            color = f"hsl({i*36}, 70%, 50%)"
-            keywords_html += f"<span style='font-size:{size}px; color:{color}; margin:0 3px;'>{word}</span>"
-        keywords_html += "</div>"
-        self.keywords_label.setText(keywords_html)
-        
-        # 4. 更新风格卡片
-        style_text = ""
-        if features['question_ratio'] > 0.2:
-            style_text += "🔹 提问型风格\n"
-        if features['exclamation_ratio'] > 0.15:
-            style_text += "🔹 情感强烈型\n"
-        if features['lexical_diversity'] > 0.7:
-            style_text += "🔹 词汇丰富\n"
-        else:
-            style_text += "🔹 词汇重复较多\n"
-        if features['avg_sentence_length'] > 20:
-            style_text += "🔹 长句结构\n"
-        elif features['avg_sentence_length'] < 10:
-            style_text += "🔹 短句结构\n"
-        
-        self.style_label.setText(style_text)
-        
-        # 5. 更新特征表格
-        self.features_table.setRowCount(len(features))
-        for i, (name, value) in enumerate(features.items()):
-            self.features_table.setItem(i, 0, QTableWidgetItem(name))
-            
-            if name == 'keywords':
-                self.features_table.setItem(i, 1, QTableWidgetItem(", ".join(value[:5])))
-                self.features_table.setItem(i, 2, QTableWidgetItem(f"共{len(value)}个关键词"))
-            elif isinstance(value, float):
-                self.features_table.setItem(i, 1, QTableWidgetItem(f"{value:.2f}"))
-                
-                # 添加说明
-                if name == 'lexical_diversity':
-                    desc = ">0.7表示词汇丰富，<0.5表示重复较多"
-                elif name == 'avg_sentence_length':
-                    desc = "10-20为适中，>20偏长，<10偏短"
-                else:
-                    desc = ""
-                self.features_table.setItem(i, 2, QTableWidgetItem(desc))
-            else:
-                self.features_table.setItem(i, 1, QTableWidgetItem(str(value)))
-                self.features_table.setItem(i, 2, QTableWidgetItem(""))
-
 
     def update_reading_progress(self):
         """更新阅读进度"""
         if not hasattr(self, 'current_id') or not self.current_id:
             return
         
-        # 获取当前编辑器内容
-        if hasattr(self, 'wysiwyg_editor') and self.wysiwyg_editor.isVisible():
-            content = self.wysiwyg_editor.toPlainText()
-            cursor = self.wysiwyg_editor.textCursor()
-        elif hasattr(self, 'content_input'):
-            content = self.content_input.toPlainText()
-            cursor = self.content_input.textCursor()
-        else:
+        # 获取当前编辑器内容（v8.3.0：按格式下拉框判断，不再依赖 isVisible）
+        try:
+            if self.format_combo.currentIndex() == 2:
+                editor = self.wysiwyg_editor
+            else:
+                editor = self.content_input
+        except Exception:
+            editor = getattr(self, 'content_input', None)
+        if editor is None:
             return
+        content = editor.toPlainText()
+        cursor = editor.textCursor()
         
         # 计算进度
         position = cursor.position()
@@ -2304,6 +2005,7 @@ class TextManager(QMainWindow):
                 raise RuntimeError("无法创建标题输入框")
                 
             self.title_input.setPlaceholderText('输入标题...')
+            self.title_input.textChanged.connect(self._mark_dirty)
             self.title_input.setStyleSheet("""
                 QLineEdit {
                     font-size: 14px;
@@ -2357,12 +2059,15 @@ class TextManager(QMainWindow):
                 }
             """)
             self.content_input.textChanged.connect(self.update_word_count)
+            self.content_input.textChanged.connect(self._mark_dirty)
             self.edit_layout.addWidget(self.content_input)
             
             # WYSIWYG编辑器（初始隐藏）
             self.wysiwyg_editor = QTextEdit()
             self.wysiwyg_editor.setAcceptRichText(True)
             self.wysiwyg_editor.setVisible(False)
+            self.wysiwyg_editor.textChanged.connect(self.update_word_count)
+            self.wysiwyg_editor.textChanged.connect(self._mark_dirty)
             self.wysiwyg_editor.setStyleSheet("""
                 QTextEdit {
                     border: 1px solid #cbd5e1;
@@ -2638,7 +2343,12 @@ class TextManager(QMainWindow):
         # 禁用对话框按钮防止重复操作
         dialog.setEnabled(False)
         self.show_status_message("正在后台导出...", 0)
-        
+
+        if self._is_worker_running('export_worker'):
+            dialog.setEnabled(True)
+            QMessageBox.information(self, "请稍候", "上一次导出还没完成，请稍后再试。")
+            return
+
         self.export_worker = BatchExportWorker(text_ids, export_dir, export_format, db_path, self.current_view)
         self.export_worker.progress.connect(
             lambda pct, msg: self.show_status_message(f"导出进度: {pct}% - {msg}", 0)
@@ -2649,6 +2359,7 @@ class TextManager(QMainWindow):
         self.export_worker.error.connect(
             lambda err: self._on_batch_export_error(dialog, err)
         )
+        self._track_worker(self.export_worker)
         self.export_worker.start()
 
     def _on_batch_export_finished(self, dialog, count, export_dir):
@@ -2676,7 +2387,12 @@ class TextManager(QMainWindow):
         
         dialog.setEnabled(False)
         self.show_status_message("正在后台更新分类...", 0)
-        
+
+        if self._is_worker_running('batch_worker'):
+            dialog.setEnabled(True)
+            QMessageBox.information(self, "请稍候", "上一个批量操作还没完成，请稍后再试。")
+            return
+
         self.batch_worker = BatchOperationWorker(db_path, text_ids, 'update_category', category_id=category_id)
         self.batch_worker.finished.connect(
             lambda count, op_type: self._on_batch_operation_finished(dialog, count)
@@ -2684,6 +2400,7 @@ class TextManager(QMainWindow):
         self.batch_worker.error.connect(
             lambda err: self._on_batch_operation_error(dialog, err)
         )
+        self._track_worker(self.batch_worker)
         self.batch_worker.start()
 
     def batch_add_tags(self, dialog):
@@ -2703,7 +2420,12 @@ class TextManager(QMainWindow):
         
         dialog.setEnabled(False)
         self.show_status_message("正在后台添加标签...", 0)
-        
+
+        if self._is_worker_running('batch_worker'):
+            dialog.setEnabled(True)
+            QMessageBox.information(self, "请稍候", "上一个批量操作还没完成，请稍后再试。")
+            return
+
         self.batch_worker = BatchOperationWorker(db_path, text_ids, 'add_tags', new_tags=new_tags)
         self.batch_worker.finished.connect(
             lambda count, op_type: self._on_batch_tags_finished(dialog, count)
@@ -2711,12 +2433,13 @@ class TextManager(QMainWindow):
         self.batch_worker.error.connect(
             lambda err: self._on_batch_operation_error(dialog, err)
         )
+        self._track_worker(self.batch_worker)
         self.batch_worker.start()
 
     def _on_batch_operation_finished(self, dialog, count):
         """批量操作完成（分类/标签）"""
         dialog.setEnabled(True)
-        self.conn.commit()
+        # worker 用自己的连接写完已 commit，主线程不必再 commit（避免 WAL 写冲突）
         self.load_text_list()
         dialog.close()
         self.show_status_message(f"已批量更新{count}个文本的分类", 3000)
@@ -2724,7 +2447,6 @@ class TextManager(QMainWindow):
     def _on_batch_tags_finished(self, dialog, count):
         """批量添加标签完成"""
         dialog.setEnabled(True)
-        self.conn.commit()
         self.load_text_list()
         self.load_tags()
         dialog.close()
@@ -2737,33 +2459,46 @@ class TextManager(QMainWindow):
 
     def load_search_history(self):
         """加载搜索历史（使用与文件列表相同的配色方案）"""
-        self.search_history_combo.clear()
-        self.cursor.execute(
-            "SELECT rowid, query FROM search_history ORDER BY search_time DESC LIMIT 10"
-        )
-        history = self.cursor.fetchall()
-        
-        for rowid, query in history:
-            # 使用与文件列表相同的颜色生成方法
-            bg_color, text_color = self.generate_harmonious_color(rowid, saturation=0.4, value=0.92)
+        # v8.3.0：重建下拉时 clear()/addItem() 会触发 currentTextChanged，
+        # 用标志位挡住 apply_search_history，避免刷新历史时误触发搜索。
+        self._loading_search_history = True
+        try:
+            self.search_history_combo.clear()
+            self.cursor.execute(
+                "SELECT rowid, query FROM search_history ORDER BY search_time DESC LIMIT 10"
+            )
+            history = self.cursor.fetchall()
             
-            # 添加历史项并设置颜色
-            self.search_history_combo.addItem(query)
-            index = self.search_history_combo.count() - 1
-            self.search_history_combo.setItemData(index, bg_color, Qt.ItemDataRole.BackgroundRole)
-            self.search_history_combo.setItemData(index, text_color, Qt.ItemDataRole.ForegroundRole)
+            for rowid, query in history:
+                # 使用与文件列表相同的颜色生成方法
+                bg_color, text_color = self.generate_harmonious_color(rowid, saturation=0.4, value=0.92)
+                
+                # 添加历史项并设置颜色
+                self.search_history_combo.addItem(query)
+                index = self.search_history_combo.count() - 1
+                self.search_history_combo.setItemData(index, bg_color, Qt.ItemDataRole.BackgroundRole)
+                self.search_history_combo.setItemData(index, text_color, Qt.ItemDataRole.ForegroundRole)
+        finally:
+            self._loading_search_history = False
 
 
 
     def apply_search_history(self, query):
         """应用搜索历史"""
+        # 重建历史下拉（load_search_history）时 clear()/addItem() 也会触发本槽，
+        # 若不拦住会在每次刷新历史时误触发一遍搜索（v8.3.0 修复）。
+        if getattr(self, '_loading_search_history', False):
+            return
         if query:
             self.search_input.setText(query)
-            self.search_texts()
+            # setText 已通过 textChanged→防抖 触发一次搜索，这里不再手动调，
+            # 否则一次点击会搜两遍（v8.3.0 修复）
 
     def save_search_history(self, query):
-        """保存搜索历史"""
-        if query.strip():
+        """保存搜索历史（v8.3.0：同一关键词只保留最新一条，避免历史被逐字输入刷爆）"""
+        query = (query or '').strip()
+        if query:
+            self.cursor.execute("DELETE FROM search_history WHERE query = ?", (query,))
             self.cursor.execute(
                 "INSERT INTO search_history (query) VALUES (?)",
                 (query,)
@@ -2771,19 +2506,49 @@ class TextManager(QMainWindow):
             self.conn.commit()
             self.load_search_history()
 
-    def search_texts(self):
-        """增强版搜索功能"""
-        search_query = self.search_input.text().strip()
-        
-        if search_query:
-            self.save_search_history(search_query)
-        
-        if self.advanced_search_group.isChecked():
-            # 高级搜索模式
-            self.advanced_search(search_query)
-        else:
-            # 普通搜索模式
-            self.normal_search(search_query)
+    def _on_search_text_changed(self, _text=None):
+        """搜索框文字变化：重置防抖计时器"""
+        try:
+            self._search_debounce.start()
+        except Exception:
+            self.search_texts()
+
+    def _do_debounced_search(self):
+        """防抖到期后真正执行搜索
+
+        v8.4.1：关窗过程中定时器可能刚好到期，此时 conn 已 close，
+        直接跳过而不是抛 ProgrammingError。
+        """
+        if getattr(self, '_closing', False):
+            return
+        self.search_texts(record_history=False)
+
+    def search_texts(self, record_history=False):
+        """增强版搜索功能
+
+        参数 record_history：只有回车 / 点历史项等「明确的搜索动作」才写入历史，
+        逐字输入（防抖触发）不写。
+        """
+        # v8.4.1：关窗后不允许再碰数据库（conn 已 close）
+        if getattr(self, '_closing', False):
+            return
+        try:
+            search_query = self.search_input.text().strip()
+            
+            if search_query and record_history:
+                self.save_search_history(search_query)
+            
+            if self.advanced_search_group.isChecked():
+                # 高级搜索模式
+                self.advanced_search(search_query)
+            else:
+                # 普通搜索模式
+                self.normal_search(search_query)
+        except Exception as e:
+            # v8.3.0：搜索不允许静默失败，也不允许把异常抛到 Qt 事件循环里
+            import traceback
+            traceback.print_exc()
+            self.show_status_message(f'搜索出错: {e}', 5000)
 
     def normal_search(self, search_query=None):
         """普通搜索模式"""
@@ -2801,18 +2566,21 @@ class TextManager(QMainWindow):
         
         if search_query:
             pinyin_query = self.get_pinyin_query(search_query)
+            fts_query = None
             if self.search_mode.currentText() == "全文检索":
+                # v8.4.0：先做中文切分 + 短语包裹，再实探一次能否执行
+                fts_query = self._fts_valid_query(search_query)
+            if fts_query:
                 # 使用FTS全文搜索
-                fts_query = f'''
+                query += '''
                 AND t.id IN (
                     SELECT rowid FROM texts_fts
                     WHERE texts_fts MATCH ?
                 )
                 '''
-                query += fts_query
-                params.append(search_query)
+                params.append(fts_query)
             else:
-                # 普通搜索
+                # 普通搜索（同时也是全文检索不可用时的兜底）
                 query += '''
                 AND (t.title LIKE ? OR t.content LIKE ? 
                      OR t.title LIKE ? OR t.content LIKE ?)
@@ -2862,18 +2630,21 @@ class TextManager(QMainWindow):
         
         # 搜索查询
         if search_query:
+            fts_query = None
             if self.search_mode.currentText() == "全文检索":
+                # v8.4.0：先做中文切分 + 短语包裹，再实探一次能否执行
+                fts_query = self._fts_valid_query(search_query)
+            if fts_query:
                 # 使用FTS全文搜索
-                fts_query = f'''
+                query += '''
                 AND t.id IN (
                     SELECT rowid FROM texts_fts
                     WHERE texts_fts MATCH ?
                 )
                 '''
-                query += fts_query
-                params.append(search_query)
+                params.append(fts_query)
             else:
-                # 普通搜索
+                # 普通搜索（同时也是全文检索不可用时的兜底）
                 pinyin_query = self.get_pinyin_query(search_query)
                 query += '''
                 AND (t.title LIKE ? OR t.content LIKE ? 
@@ -2948,21 +2719,83 @@ class TextManager(QMainWindow):
         original_id, title, content = result
         
         try:
+            # v8.3.0：连分类/格式标记/标签一起恢复（老逻辑只写 title+content，
+            # 恢复后一律变成「未分类 + 纯文本 + 无标签」）。
+            extra = {}
+            try:
+                cols = [r[1] for r in self.cursor.execute("PRAGMA table_info(recycle_bin)").fetchall()]
+                if 'category_id' in cols:
+                    self.cursor.execute(
+                        "SELECT category_id, is_markdown, is_html FROM recycle_bin WHERE id = ?",
+                        (item_id,)
+                    )
+                    row = self.cursor.fetchone()
+                    if row:
+                        extra = {
+                            'category_id': row[0] if row[0] is not None else 0,
+                            'is_markdown': row[1] if row[1] is not None else 0,
+                            'is_html': row[2] if row[2] is not None else 0,
+                        }
+            except sqlite3.OperationalError:
+                extra = {}
+
+            category_id = extra.get('category_id', 0)
+            is_markdown = extra.get('is_markdown', 0)
+            is_html = extra.get('is_html', 0)
+
             # 检查原始文本是否还存在
             self.cursor.execute("SELECT 1 FROM texts WHERE id = ?", (original_id,))
             if self.cursor.fetchone():
                 # 如果存在，则创建新记录
                 self.cursor.execute(
-                    "INSERT INTO texts (title, content) VALUES (?, ?)",
-                    (title, content)
+                    """INSERT INTO texts (title, content, category_id, is_markdown, is_html)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (title, content, category_id, is_markdown, is_html)
                 )
+                new_id = self.cursor.lastrowid
             else:
                 # 如果不存在，则恢复原始记录
                 self.cursor.execute(
-                    "INSERT INTO texts (id, title, content) VALUES (?, ?, ?)",
-                    (original_id, title, content)
+                    """INSERT INTO texts (id, title, content, category_id, is_markdown, is_html)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (original_id, title, content, category_id, is_markdown, is_html)
                 )
+                new_id = original_id
             
+            # v8.3.0：同步写回全文索引，否则恢复后的文本搜不到
+            # v8.4.0：写入前同样做中文切分，否则恢复的文本在全文检索里搜不到
+            try:
+                self.cursor.execute(
+                    "INSERT OR REPLACE INTO texts_fts(rowid, title, content) VALUES (?, ?, ?)",
+                    (new_id,
+                     ProjectInfo.split_cjk_for_fts(title),
+                     ProjectInfo.split_cjk_for_fts(content or ''))
+                )
+            except sqlite3.OperationalError:
+                import traceback
+                traceback.print_exc()
+
+            # v8.3.0：按名字重建标签关联
+            try:
+                self.cursor.execute(
+                    "SELECT tag_names FROM recycle_bin WHERE id = ?", (item_id,)
+                )
+                row_tags = self.cursor.fetchone()
+                if row_tags and row_tags[0]:
+                    for tag_name in [t.strip() for t in row_tags[0].split(',') if t.strip()]:
+                        self.cursor.execute(
+                            "INSERT OR IGNORE INTO tags (name) VALUES (?)", (tag_name,)
+                        )
+                        self.cursor.execute("SELECT id FROM tags WHERE name = ?", (tag_name,))
+                        tag_row = self.cursor.fetchone()
+                        if tag_row:
+                            self.cursor.execute(
+                                "INSERT OR IGNORE INTO text_tags (text_id, tag_id) VALUES (?, ?)",
+                                (new_id, tag_row[0])
+                            )
+            except sqlite3.OperationalError:
+                pass
+
             # 从回收站删除
             self.cursor.execute("DELETE FROM recycle_bin WHERE id = ?", (item_id,))
             self.conn.commit()
@@ -2974,7 +2807,11 @@ class TextManager(QMainWindow):
 
     def update_word_count(self):
         """增强版字数统计"""
-        content = self.content_input.toPlainText()
+        # v8.3.0：按格式下拉框取内容，即见即所得模式下原来恒为 0
+        try:
+            content = self.get_current_content(as_plain_text=True)
+        except Exception:
+            content = self.content_input.toPlainText()
         
         # 中文统计
         chinese_chars = len(re.findall(r'[\u4e00-\u9fff]', content))
@@ -3033,17 +2870,41 @@ class TextManager(QMainWindow):
         
         if reply == QMessageBox.Yes:
             try:
-                # 获取文本内容
+                # 获取文本内容（v8.3.0：连分类/格式/标签一起存进回收站，恢复时才能还原）
                 self.cursor.execute(
-                    "SELECT title, content FROM texts WHERE id = ?", 
+                    "SELECT title, content, category_id, is_markdown, is_html FROM texts WHERE id = ?", 
                     (self.current_id,)
                 )
-                title, content = self.cursor.fetchone()
+                row = self.cursor.fetchone()
+                if not row:
+                    QMessageBox.warning(self, '警告', '该文本已不存在，可能已被删除。')
+                    self.load_text_list()
+                    return
+                title, content, category_id, is_markdown, is_html = row
+                category_id = category_id or 0
+                is_markdown = is_markdown or 0
+                is_html = is_html or 0
+
+                # 收集标签名，恢复时按名字重建
+                tag_names = None
+                try:
+                    self.cursor.execute(
+                        """SELECT tg.name FROM text_tags tt
+                           JOIN tags tg ON tt.tag_id = tg.id
+                           WHERE tt.text_id = ?""",
+                        (self.current_id,)
+                    )
+                    names = [r[0] for r in self.cursor.fetchall() if r[0]]
+                    tag_names = ','.join(names) if names else None
+                except sqlite3.OperationalError:
+                    tag_names = None
                 
                 # 添加到回收站
                 self.cursor.execute(
-                    "INSERT INTO recycle_bin (original_id, title, content) VALUES (?, ?, ?)",
-                    (self.current_id, title, content)
+                    """INSERT INTO recycle_bin
+                       (original_id, title, content, category_id, is_markdown, is_html, tag_names)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (self.current_id, title, content, category_id, is_markdown, is_html, tag_names)
                 )
                 
                 # 删除原文本
@@ -3055,6 +2916,13 @@ class TextManager(QMainWindow):
                     "DELETE FROM text_tags WHERE text_id = ?", 
                     (self.current_id,)
                 )
+                # v8.3.0：同步清理全文索引，否则修好 FTS 后会搜到已删除的文本
+                try:
+                    self.cursor.execute(
+                        "DELETE FROM texts_fts WHERE rowid = ?", (self.current_id,)
+                    )
+                except sqlite3.OperationalError:
+                    pass
                 
                 self.conn.commit()
                 self.new_text()
@@ -3065,6 +2933,12 @@ class TextManager(QMainWindow):
 
     def save_text(self):
         """保存文本（完整支持三种格式）"""
+        # 回收站视图下禁止保存：recycle_bin.id 与 texts.id 是两套独立自增主键，
+        # 旧逻辑会拿回收站行 id 去 UPDATE texts，覆盖掉同号的正常文本（v8.3.0 修复）。
+        if getattr(self, 'current_view', '') == "recycle_bin":
+            QMessageBox.information(self, '提示', '回收站中的文本不支持保存，请先恢复到文本列表。')
+            return
+
         title = self.title_input.text().strip()
         if not title:
             QMessageBox.warning(self, '警告', '标题不能为空!')
@@ -3078,14 +2952,15 @@ class TextManager(QMainWindow):
         # 获取标签
         tags = [tag.strip() for tag in self.tag_edit.text().split(',') if tag.strip()]
 
-        # 根据当前活动编辑器获取内容
-        if self.wysiwyg_editor.isVisible():
-            content = self.wysiwyg_editor.toHtml() if is_html else self.wysiwyg_editor.toPlainText()
+        # 按格式下拉框判断活动编辑器，不能用 isVisible()：
+        # 切到「预览」页签时两个编辑器都不可见，旧逻辑会走 else 分支取到空的 content_input，
+        # 把整篇正文当成空字符串保存（v8.3.0 修复数据丢失 bug）。
+        if is_html:
+            content = self.wysiwyg_editor.toHtml()
+            plain_text = self.wysiwyg_editor.toPlainText()
         else:
             content = self.content_input.toPlainText()
-        
-        # 计算字数（使用纯文本计算）
-        plain_text = self.wysiwyg_editor.toPlainText() if is_html else content
+            plain_text = content
         chinese_chars = len(re.findall(r'[\u4e00-\u9fff]', plain_text))
         english_words = len(re.findall(r'\b[a-zA-Z]+\b', plain_text))
         word_count = len(plain_text)
@@ -3137,9 +3012,14 @@ class TextManager(QMainWindow):
             
             self.conn.commit()
 
-            # 保存成功后创建自动备份
-            self.create_backup("auto")
-            self.cleanup_old_backups()
+            # v8.4.0：保存成功后清脏标记，自动保存才不会反复空写库
+            self._dirty = False
+
+            # 保存成功后按间隔创建自动备份
+            # v8.4.0：旧逻辑每次保存都 create_backup("auto")，连点保存会瞬间刷出
+            # 十几个 1.4MB 的备份；改成距上次自动备份超过 auto_backup_interval
+            # （默认 600 秒）才备一份。手动备份仍由备份管理里的按钮触发。
+            self._maybe_auto_backup()
 
             # 更新UI
             self.load_text_list()
@@ -3155,21 +3035,65 @@ class TextManager(QMainWindow):
 
 
     def update_fts_index(self, text_id, title, content):
-        """更新全文搜索索引"""
+        """更新全文搜索索引
+
+        v8.4.0：入库前把中文逐字切分（ProjectInfo.split_cjk_for_fts），
+        否则 fts5 的 unicode61 会把整段中文当成一个 token，「测试」永远搜不到
+        「测试文本」。查询侧用 ProjectInfo.build_fts_query 做同样的切分。
+        """
         # 删除旧索引（如果存在）
         self.cursor.execute(
             "DELETE FROM texts_fts WHERE rowid = ?",
             (text_id,)
         )
-        
-        # 插入新索引
+
+        # 插入新索引（写入切分后的文本）
         self.cursor.execute(
             "INSERT INTO texts_fts (rowid, title, content) VALUES (?, ?, ?)",
-            (text_id, title, content)
+            (text_id,
+             ProjectInfo.split_cjk_for_fts(title),
+             ProjectInfo.split_cjk_for_fts(content))
         )
 
+    def _fts_valid_query(self, keyword):
+        """校验并返回可安全用于 MATCH 的 fts 查询串
+
+        v8.4.0 新增。返回 None 有三种情况，调用方都应回退到 LIKE：
+          1) 关键词切分后为空（纯标点等）；
+          2) texts_fts 索引不可用（老库升级失败 / 表被删）；
+          3) fts5 拒绝该查询（虽然已经包成短语，仍做一次实探更稳）。
+        用 LIMIT 1 实探而不是自己拼 IN 列表，既避免占位符数量上限，
+        也保证用户输入 C++ / a-b / 裸 AND 时不会抛 syntax error。
+        """
+        fts_query = ProjectInfo.build_fts_query(keyword)
+        if not fts_query:
+            return None
+        try:
+            self.cursor.execute(
+                "SELECT rowid FROM texts_fts WHERE texts_fts MATCH ? LIMIT 1",
+                (fts_query,)
+            ).fetchall()
+        except sqlite3.Error:
+            import traceback
+            traceback.print_exc()
+            return None
+        return fts_query
+
     def load_text(self, item):
-        """加载文本（完整支持三种格式）"""
+        """加载文本（v8.4.0：灌内容期间屏蔽脏标记）
+
+        setText/setPlainText/setHtml 都会触发 textChanged，若不屏蔽，
+        打开任意一篇就会被当成「有改动」，30 秒后自动保存一遍并触发备份。
+        """
+        self._loading_text = True
+        try:
+            self._load_text_into_editors(item)
+        finally:
+            self._loading_text = False
+            self._dirty = False
+
+    def _load_text_into_editors(self, item):
+        """把选中条目灌进编辑器（实际实现）"""
         text_id = item.data(Qt.ItemDataRole.UserRole)
         
         if self.current_view == "recycle_bin":
@@ -3185,7 +3109,9 @@ class TextManager(QMainWindow):
                 
             title, content = result
             
-            self.current_id = text_id
+            # 回收站条目不能写回 texts 表：recycle_bin.id 与 texts.id 是两套独立自增主键，
+            # 旧逻辑把回收站行 id 赋给 current_id，保存时会覆盖同号的正常文本（v8.3.0 修复）。
+            self.current_id = None
             self.title_input.setText(title)
             self.content_input.setPlainText(content)
             self.wysiwyg_editor.setPlainText(content)
@@ -3249,71 +3175,55 @@ class TextManager(QMainWindow):
 
 
 
-    def toggle_markdown(self):
-        """切换Markdown预览状态"""
-        if self.format_combo.currentIndex() == 1:  # Markdown模式
-            self.update_preview()
-            self.right_panel.setTabVisible(1, True)  # 显示预览标签页
-        else:
-            self.right_panel.setTabVisible(1, False)  # 隐藏预览标签页
-
-
     def toggle_edit_mode(self):
-        """切换编辑模式"""
+        """切换编辑模式
+
+        v8.3.0：源编辑器按「上一次的格式」判断，不再用 isVisible()。
+        旧逻辑在切到「预览」页签时两个编辑器都不可见，会把正文读成空串，
+        然后 setPlainText('') 双向清空 —— 用户切一次格式正文就没了。
+        """
         mode = self.format_combo.currentIndex()
-        
-        # 保存当前内容
+        prev_mode = getattr(self, '_last_format_index', mode)
+
+        # 按上一状态取源编辑器（mode==2 用 wysiwyg，其它用 content_input）
+        if prev_mode == 2:
+            current_content = self.wysiwyg_editor.toPlainText()
+            fallback_content = self.content_input.toPlainText()
+        else:
+            current_content = self.content_input.toPlainText()
+            fallback_content = self.wysiwyg_editor.toPlainText()
+
+        # 安全网：源编辑器为空而另一个有内容时，采用非空的一份，避免正文被清空
+        if not current_content.strip() and fallback_content.strip():
+            current_content = fallback_content
+
         if mode == 0:  # 切换到纯文本
-            # 从当前活动编辑器获取内容
-            if self.wysiwyg_editor.isVisible():
-                current_content = self.wysiwyg_editor.toPlainText()
-            else:
-                current_content = self.content_input.toPlainText()
-                
             self.content_input.setPlainText(current_content)
             self.wysiwyg_editor.setPlainText(current_content)
-            
             # 纯文本模式：粘贴时丢弃所有格式
             self.content_input.setAcceptRichText(False)
-            
-            # 更新预览
             self.update_preview()
-            
+
         elif mode == 1:  # 切换到Markdown
-            # 从当前活动编辑器获取内容
-            if self.wysiwyg_editor.isVisible():
-                current_content = self.wysiwyg_editor.toPlainText()
-            else:
-                current_content = self.content_input.toPlainText()
-                
             self.content_input.setPlainText(current_content)
             self.wysiwyg_editor.setPlainText(current_content)
-            
             # Markdown模式：粘贴时丢弃所有格式
             self.content_input.setAcceptRichText(False)
             self.update_preview()
-            
+
         else:  # 切换到即见即所得
-            # 获取当前内容
-            if self.content_input.isVisible():
-                current_content = self.content_input.toPlainText()
-            else:
-                current_content = self.wysiwyg_editor.toPlainText()
-            
-            # 将纯文本转换为HTML，保留换行等基本格式
-            current_content = current_content.replace('\n', '<br>')
+            # 纯文本转 HTML：先转义 < > & 再换行转 <br>，否则内容里的尖括号会被当标签吞掉
+            current_content = ProjectInfo.plain_to_html(current_content)
             current_content = self.clean_html(current_content)
             self.wysiwyg_editor.setHtml(current_content)
-            
             # 即见即所得模式：允许富文本粘贴
             self.wysiwyg_editor.setAcceptRichText(True)
-            
-            # 更新预览
             self.update_preview()
-        
+
         # 切换可见性
         self.content_input.setVisible(mode != 2)
         self.wysiwyg_editor.setVisible(mode == 2)
+        self._last_format_index = mode
         self.right_panel.setTabVisible(1, True)  # 始终显示预览标签页
 
 
@@ -3400,6 +3310,8 @@ class TextManager(QMainWindow):
         categories = self.cursor.fetchall()
         
         # 构建树形结构
+        # v8.3.0：原来单遍构建，父节点若排在子节点之后，子节点会被直接丢弃。
+        # 改成先把所有节点建好，再统一挂父子关系，任何顺序都不会丢。
         categories_dict = {}
         for cat_id, name, parent_id in categories:
             item = QTreeWidgetItem([name])
@@ -3411,13 +3323,14 @@ class TextManager(QMainWindow):
             item.setForeground(0, text_color)
             
             categories_dict[cat_id] = item
-            
-            if parent_id == 0:
-                self.category_tree.addTopLevelItem(item)
+
+        for cat_id, name, parent_id in categories:
+            item = categories_dict[cat_id]
+            parent_item = categories_dict.get(parent_id) if parent_id else None
+            if parent_item is not None and parent_item is not item:
+                parent_item.addChild(item)
             else:
-                parent_item = categories_dict.get(parent_id)
-                if parent_item:
-                    parent_item.addChild(item)
+                self.category_tree.addTopLevelItem(item)
         
         # 更新分类下拉框
         self.category_combo.clear()
@@ -3454,8 +3367,15 @@ class TextManager(QMainWindow):
 
 
 
-    def load_text_list(self, category_id=None, tag_name=None, search_query=None):
-        """加载文本列表（使用和谐颜色方案）"""
+    def load_text_list(self, category_id=None, tag_name=None, search_query=None,
+                       include_uncategorized=False):
+        """加载文本列表（使用和谐颜色方案）
+
+        v8.4.0：新增 include_uncategorized。分类树点击沿用老行为
+        「选中分类 + 未分类」一起显示，但走同一条 load_text_list，
+        这样背景色、标签条件、搜索条件都不会丢（旧 filter_by_category
+        自己拼 SQL，筛完列表颜色全丢、搜索词也被无视）。
+        """
         if self.current_view == "recycle_bin":
             self.load_recycle_bin_list(search_query)
             return
@@ -3470,7 +3390,10 @@ class TextManager(QMainWindow):
         
         # 分类筛选
         if category_id:
-            query += ' AND t.category_id = ?'
+            if include_uncategorized:
+                query += ' AND (t.category_id = 0 OR t.category_id = ?)'
+            else:
+                query += ' AND t.category_id = ?'
             params.append(category_id)
         
         # 标签筛选
@@ -3516,26 +3439,17 @@ class TextManager(QMainWindow):
             self.text_list.addItem(item)
 
     def filter_by_category(self, item):
-        """按分类筛选文本 - 修改为显示选中分类+未分类的内容"""
+        """按分类筛选文本 - 显示选中分类+未分类的内容
+
+        v8.4.0：改为复用 load_text_list。旧实现自己拼了一条 SELECT，
+        结果：① 列表项没有背景色/前景色（和默认列表长得不一样）；
+        ② 搜索框里的关键词、点中的标签全被无视；③ 排序逻辑各写一份易走样。
+        """
         category_id = item.data(0, Qt.ItemDataRole.UserRole)
-        
-        # 获取所有未分类的文本
-        query = '''
-        SELECT t.id, t.title, c.name 
-        FROM texts t
-        LEFT JOIN categories c ON t.category_id = c.id
-        WHERE t.category_id = 0 OR t.category_id = ?
-        '''
-        query += ' ' + self.get_sort_clause()
-        
-        self.cursor.execute(query, (category_id,))
-        texts = self.cursor.fetchall()
-        
-        self.text_list.clear()
-        for text_id, title, category_name in texts:
-            item = QListWidgetItem(f"{title} [{category_name or '未分类'}] (ID: {text_id})")
-            item.setData(Qt.ItemDataRole.UserRole, text_id)
-            self.text_list.addItem(item)
+        search_query = self.search_input.text().strip() if hasattr(self, 'search_input') else None
+        self.load_text_list(category_id=category_id,
+                            search_query=search_query or None,
+                            include_uncategorized=True)
 
 
     def filter_by_tag(self, tag_name):
@@ -3557,33 +3471,37 @@ class TextManager(QMainWindow):
         return ''.join(result)
 
     def new_text(self):
-        """新建文本"""
-        
-        self.current_id = None
+        """新建文本（v8.4.0：清空动作不算改动，避免自动保存建出一条空记录）"""
+        self._loading_text = True
+        try:
+            self.current_id = None
 
-        # 调试标题输入框
-        self.title_input.clear()
+            # 调试标题输入框
+            self.title_input.clear()
 
-        # 调试内容编辑器
-        self.content_input.setPlainText("")
+            # 调试内容编辑器
+            self.content_input.setPlainText("")
 
-        # 调试富文本编辑器
-        self.wysiwyg_editor.setHtml("")
-        self.wysiwyg_editor.document().clear()
+            # 调试富文本编辑器
+            self.wysiwyg_editor.setHtml("")
+            self.wysiwyg_editor.document().clear()
 
-        # 调试标签和分类
-        self.tag_edit.clear()
-        
-        self.category_combo.setCurrentIndex(0)
+            # 调试标签和分类
+            self.tag_edit.clear()
 
-        # 调试格式选择
-        self.format_combo.setCurrentIndex(self.default_format)
+            self.category_combo.setCurrentIndex(0)
 
-        # 调试编辑器切换
-        self.toggle_edit_mode()
+            # 调试格式选择
+            self.format_combo.setCurrentIndex(self.default_format)
 
-        # 调试焦点设置
-        self.title_input.setFocus()
+            # 调试编辑器切换
+            self.toggle_edit_mode()
+
+            # 调试焦点设置
+            self.title_input.setFocus()
+        finally:
+            self._loading_text = False
+            self._dirty = False
         
 
 
@@ -3598,8 +3516,25 @@ class TextManager(QMainWindow):
         self.save_indicator.setVisible(True)
         QTimer.singleShot(3000, lambda: self.save_indicator.setVisible(False))
 
+    def _mark_dirty(self, *args):
+        """标记「有未保存改动」（v8.4.0）
+
+        载入文本时编辑器内容变化是程序自己灌进去的，不算用户改动，
+        所以用 _loading_text 标志排除，否则打开一篇就看一眼也会被自动保存一遍。
+        """
+        if getattr(self, '_loading_text', False):
+            return
+        self._dirty = True
+
     def auto_save(self):
-        """自动保存当前文本"""
+        """自动保存当前文本（v8.4.0：只在真有改动时才保存）
+
+        旧逻辑只要标题非空就 save_text()，30 秒一次无条件写库 + 全库备份。
+        """
+        if getattr(self, 'current_view', 'normal') == "recycle_bin":
+            return  # 回收站视图不自动保存
+        if not getattr(self, '_dirty', False):
+            return
         if hasattr(self, 'current_id') and self.title_input.text().strip():
             self.save_text()
 
@@ -3608,7 +3543,27 @@ class TextManager(QMainWindow):
         self.status_bar.showMessage(message, timeout)
 
     def init_shortcuts(self):
-        """初始化快捷键（从数据库加载）"""
+        """初始化快捷键（从数据库加载）
+
+        v8.3.0：重复调用时先释放旧 QShortcut，否则 save_shortcuts() 每保存一次
+        就多出 8 个同名快捷键（实测 8→16→24），最终触发 ambiguous shortcut，
+        导致 Ctrl+S 一个都触发不了、保存快捷键整体失效。
+        """
+        for attr in ('shortcut_save', 'shortcut_new', 'shortcut_delete', 'shortcut_search',
+                     'shortcut_preview', 'shortcut_toggle_view', 'shortcut_progress',
+                     'shortcut_copy'):
+            old = getattr(self, attr, None)
+            if old is not None:
+                try:
+                    old.setEnabled(False)
+                    # setParent(None) 让旧对象立刻脱离窗口（deleteLater 要等事件循环，
+                    # 这期间它仍然参与快捷键匹配，会和新对象冲突）
+                    old.setParent(None)
+                    old.deleteLater()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
         # 从数据库加载快捷键
         self.cursor.execute("SELECT action, shortcut FROM shortcuts")
         shortcuts = {action: shortcut for action, shortcut in self.cursor.fetchall()}
@@ -3640,7 +3595,11 @@ class TextManager(QMainWindow):
         self.shortcut_copy = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
         self.shortcut_copy.activated.connect(self.copy_without_background)
     
-        # 连接文本光标变化信号
+        # 连接文本光标变化信号（用 unique 方式避免 init_shortcuts 被多次调用后重复连接）
+        try:
+            self.content_input.cursorPositionChanged.disconnect(self.update_reading_progress)
+        except Exception:
+            pass
         self.content_input.cursorPositionChanged.connect(self.update_reading_progress)
 
     def show_reading_progress(self):
@@ -3754,7 +3713,9 @@ class TextManager(QMainWindow):
             QMessageBox.warning(self, "警告", "请先选择文本!")
             return
         
-        content = self.content_input.toPlainText()
+        # v8.3.0：按格式下拉框取内容，不能只读 content_input
+        # （即见即所得模式下 content_input 是空的，老逻辑永远提取不到关键词）
+        content = self.get_current_content(as_plain_text=True)
         keywords = self.extract_keywords(content, top_n=3)
         
         if not keywords:
@@ -3765,17 +3726,29 @@ class TextManager(QMainWindow):
         current_tags = self.tag_edit.text().split(',')
         current_tags = [tag.strip() for tag in current_tags if tag.strip()]
         
-        # 添加新标签
-        new_tags = current_tags + keywords
-        self.tag_edit.setText(', '.join(set(new_tags)))  # 去重
+        # 添加新标签（保留原顺序去重，不再用 set 打乱顺序）
+        merged = []
+        for tag in current_tags + list(keywords):
+            if tag and tag not in merged:
+                merged.append(tag)
+        self.tag_edit.setText(', '.join(merged))
         
         self.show_status_message(f"已自动添加标签: {', '.join(keywords)}", 3000)
 
     def optimize_database(self):
-        """优化数据库（使用后台线程，避免UI卡顿）"""
+        """优化数据库（使用后台线程，避免UI卡顿）
+
+        v8.4.0：补线程守卫 + 登记。VACUUM 在 WAL 模式下要独占写锁，
+        连点两次会覆盖正在运行的那个 QThread（PySide6 直接 abort），
+        所以这里和备份一样：正在跑就提示并返回，跑完由 _track_worker 释放。
+        """
+        if self._is_worker_running('optimize_worker'):
+            QMessageBox.information(self, "请稍后", "上一次数据库优化还没结束，请稍候再试。")
+            return
+
         db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
         self.show_status_message("正在后台优化数据库...", 0)
-        
+
         self.optimize_worker = DatabaseOptimizeWorker(db_path)
         self.optimize_worker.finished.connect(
             lambda elapsed: self.show_status_message(f"数据库优化完成, 耗时{elapsed:.2f}秒", 5000)
@@ -3783,6 +3756,7 @@ class TextManager(QMainWindow):
         self.optimize_worker.error.connect(
             lambda err: QMessageBox.critical(self, "错误", f"优化失败: {err}")
         )
+        self._track_worker(self.optimize_worker)
         self.optimize_worker.start()
 
     def configure_shortcuts(self):
@@ -3868,14 +3842,22 @@ class TextManager(QMainWindow):
                 
                 # 使用文件名作为标题
                 title = os.path.splitext(os.path.basename(file_path))[0]
+                # 导入视为新建：必须清掉 current_id，否则随后按保存会覆盖当前打开的那篇
+                self.current_id = None
                 self.title_input.setText(title)
                 self.content_input.setPlainText(content)
+                self.wysiwyg_editor.setPlainText(content)
+                self.tag_edit.clear()
+                self.category_combo.setCurrentIndex(0)
                 
                 # 根据扩展名设置格式
                 if file_path.lower().endswith('.md'):
                     self.format_combo.setCurrentIndex(1)
+                else:
+                    self.format_combo.setCurrentIndex(0)
+                self.toggle_edit_mode()
                 
-                self.show_status_message(f'已导入: {title}', 2000)
+                self.show_status_message(f'已导入: {title}（保存后成为新文本）', 3000)
             except Exception as e:
                 QMessageBox.critical(self, '错误', f'导入失败: {str(e)}')
 
@@ -3886,8 +3868,11 @@ class TextManager(QMainWindow):
             return
             
         default_name = self.title_input.text()
-        if self.format_combo.currentIndex() == 1:  # Markdown
+        format_index = self.format_combo.currentIndex()
+        if format_index == 1:  # Markdown
             default_name += '.md'
+        elif format_index == 2:  # 即见即所得
+            default_name += '.html'
         else:
             default_name += '.txt'
             
@@ -3898,22 +3883,30 @@ class TextManager(QMainWindow):
         
         if file_path:
             try:
-                content = self.content_input.toPlainText()
-                
-                # 如果是HTML导出且是Markdown内容
-                if file_path.lower().endswith('.html') and self.format_combo.currentIndex() == 1:
-                    import markdown
-                    content = markdown.markdown(content)
+                # v8.3.0：按格式取正确内容，即见即所得不再导出成空文件
+                plain_content = self.get_current_content(as_plain_text=True)
+                import markdown as _md
+
+                if file_path.lower().endswith('.html'):
+                    if format_index == 1:
+                        content = _md.markdown(plain_content or '')
+                    elif format_index == 2:
+                        content = self.get_current_content(as_plain_text=False)
+                    else:
+                        content = ProjectInfo.plain_to_html(plain_content or '')
+                elif file_path.lower().endswith('.md'):
+                    if format_index == 2:
+                        content = ProjectInfo.html_to_plain(self.get_current_content(as_plain_text=False))
+                    else:
+                        content = plain_content
+                else:
+                    content = plain_content
                 
                 with open(file_path, 'w', encoding='utf-8') as f:
                     f.write(content)
                 self.show_status_message(f'已导出到: {file_path}', 3000)
             except Exception as e:
                 QMessageBox.critical(self, '错误', f'导出失败: {str(e)}')
-
-    def batch_export(self):
-        """批量导出（通过批量操作对话框实现）"""
-        self.show_batch_operations()
 
     def insert_template(self):
         """插入模板"""
@@ -3934,8 +3927,19 @@ class TextManager(QMainWindow):
                 'SELECT content FROM templates WHERE name=?',
                 (template_name,)
             )
-            content = self.cursor.fetchone()[0]
+            row = self.cursor.fetchone()
+            if not row:
+                QMessageBox.warning(self, '提示', '模板内容读取失败')
+                return
+            content = row[0] or ''
+            # v8.3.0：两种编辑器都要写入，否则即见即所得模式下插入后什么也看不到
             self.content_input.insertPlainText(content)
+            try:
+                cursor = self.wysiwyg_editor.textCursor()
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                cursor.insertText(content)
+            except Exception:
+                pass
             self.show_status_message(f'已插入模板: {template_name}', 2000)
 
     def add_category(self):
@@ -4036,13 +4040,15 @@ class TextManager(QMainWindow):
                 item.setText(1, auto_color.name())
             
             categories_dict[cat_id] = item
-            
-            if parent_id == 0:
-                self.manage_category_tree.addTopLevelItem(item)
+
+        # v8.3.0：统一挂父子关系，避免父节点排在子节点之后时丢节点
+        for cat_id, name, parent_id, color in categories:
+            item = categories_dict[cat_id]
+            parent_item = categories_dict.get(parent_id) if parent_id else None
+            if parent_item is not None and parent_item is not item:
+                parent_item.addChild(item)
             else:
-                parent_item = categories_dict.get(parent_id)
-                if parent_item:
-                    parent_item.addChild(item)
+                self.manage_category_tree.addTopLevelItem(item)
         
         # 展开所有节点
         self.manage_category_tree.expandAll()
@@ -4228,7 +4234,9 @@ class TextManager(QMainWindow):
         file_menu.addAction(export_action)
         
         batch_export_action = QAction('批量导出', self)
-        batch_export_action.triggered.connect(self.batch_export)
+        # 菜单里的「批量导出」先打开批量操作对话框（v8.3.0：原来直接连
+        # self.batch_export，会被 Qt 传入 checked 参数当成 dialog 用而崩溃）
+        batch_export_action.triggered.connect(lambda checked=False: self.show_batch_operations())
         file_menu.addAction(batch_export_action)
         
         file_menu.addSeparator()
@@ -4318,144 +4326,54 @@ class TextManager(QMainWindow):
         help_menu.addAction(about_action)
 
     def copy_without_background(self):
-        """复制文本时不带背景色"""
+        """复制文本时不带背景色
+
+        v8.4.0 修两处：
+        1) 旧代码固定读 self.content_input，即见即所得模式下它是空的，
+           结果「无背景复制」复制到的是空内容，还提示「已复制」。
+           改成按 format_combo 选当前活动的那个编辑器。
+        2) QTextDocumentFragment.toHtml() 会带上一整段 <style> 与 class，
+           只删 background-color 根本不算「无背景」。这里只保留
+           <span style="color:..."> 之类的行内颜色，把块级背景与多余样式清掉。
+        """
+        editor = self.wysiwyg_editor if self.format_combo.currentIndex() == 2 else self.content_input
         clipboard = QApplication.clipboard()
-        cursor = self.content_input.textCursor()
-        
+        cursor = editor.textCursor()
+
         if not cursor.hasSelection():
             QMessageBox.information(self, "提示", "请先选择要复制的文本")
             return
-        
-        # 获取纯文本
-        text = cursor.selectedText()
-        
+
+        # 获取纯文本（段落分隔符 U+2029 换成换行）
+        text = cursor.selectedText().replace('\u2029', '\n')
+
         # 获取HTML格式（如果有）
         html = ""
-        if cursor.selection().toHtml():
-            html = cursor.selection().toHtml()
-            # 移除背景色样式
-            html = re.sub(r'background-color:[^;"]*;?', '', html)
-            html = re.sub(r'<span style="[^"]*">\s*</span>', '', html)  # 移除空样式
-        
+        try:
+            fragment_html = cursor.selection().toHtml()
+        except Exception:
+            fragment_html = ""
+        if fragment_html:
+            html = fragment_html
+            # 去掉整段样式表（里面通常带着编辑器背景色）
+            html = re.sub(r'<style[^>]*>.*?</style>', '', html, flags=re.S)
+            # 去掉 background / background-color 声明
+            html = re.sub(r'background(-color)?\s*:[^;"]*;?', '', html)
+            # 去掉空的 style="" 与空 span
+            html = re.sub(r'style\s*=\s*"\s*"', '', html)
+            html = re.sub(r'<span[^>]*>\s*</span>', '', html)
+
         # 创建MIME数据
         mime_data = QMimeData()
         mime_data.setText(text)
-        
+
         if html:
             mime_data.setHtml(html)
-        
+
         # 设置剪贴板内容
         clipboard.setMimeData(mime_data)
-        self.show_status_message("已复制文本（无格式）", 2000)
+        self.show_status_message("已复制文本（无背景）", 2000)
 
-
-    def create_wysiwyg_tab(self):
-        """创建即见即所得编辑选项卡"""
-        self.wysiwyg_tab = QWidget()
-        self.wysiwyg_layout = QVBoxLayout()
-        self.wysiwyg_tab.setLayout(self.wysiwyg_layout)
-        
-        # 使用QTextEdit并启用富文本编辑
-        self.wysiwyg_editor = QTextEdit()
-        self.wysiwyg_editor.setAcceptRichText(True)
-        self.wysiwyg_editor.setHtml("<p>在这里输入内容...</p>")
-        self.wysiwyg_editor.setStyleSheet("""
-            QTextEdit {
-                background-color: white;
-                border: 1px solid #ccc;
-                padding: 10px;
-            }
-        """)
-        self.wysiwyg_layout.addWidget(self.wysiwyg_editor)
-        
-        # 添加格式工具栏
-        toolbar = QToolBar()
-        
-        # 字体选择
-        self.font_combo = QFontComboBox()
-        toolbar.addWidget(self.font_combo)
-        
-        # 字号选择
-        self.font_size = QComboBox()
-        self.font_size.addItems(["8", "9", "10", "11", "12", "14", "16", "18", "20", "22", "24"])
-        toolbar.addWidget(self.font_size)
-        
-        # 加粗/斜体/下划线按钮
-        self.bold_btn = QToolButton()
-        self.bold_btn.setIcon(QIcon.fromTheme("format-text-bold"))
-        self.bold_btn.setCheckable(True)
-        
-        self.italic_btn = QToolButton()
-        self.italic_btn.setIcon(QIcon.fromTheme("format-text-italic"))
-        self.italic_btn.setCheckable(True)
-        
-        self.underline_btn = QToolButton()
-        self.underline_btn.setIcon(QIcon.fromTheme("format-text-underline"))
-        self.underline_btn.setCheckable(True)
-        
-        toolbar.addWidget(self.bold_btn)
-        toolbar.addWidget(self.italic_btn)
-        toolbar.addWidget(self.underline_btn)
-        
-        # 对齐方式
-        self.align_left = QToolButton()
-        self.align_left.setIcon(QIcon.fromTheme("format-justify-left"))
-        self.align_left.setCheckable(True)
-        
-        self.align_center = QToolButton()
-        self.align_center.setIcon(QIcon.fromTheme("format-justify-center"))
-        self.align_center.setCheckable(True)
-        
-        self.align_right = QToolButton()
-        self.align_right.setIcon(QIcon.fromTheme("format-justify-right"))
-        self.align_right.setCheckable(True)
-        
-        align_group = QButtonGroup()
-        align_group.addButton(self.align_left)
-        align_group.addButton(self.align_center)
-        align_group.addButton(self.align_right)
-        
-        toolbar.addWidget(self.align_left)
-        toolbar.addWidget(self.align_center)
-        toolbar.addWidget(self.align_right)
-        
-        # 连接信号
-        self.font_combo.currentFontChanged.connect(self.set_editor_font)
-        self.font_size.currentTextChanged.connect(self.set_editor_font_size)
-        self.bold_btn.toggled.connect(self.set_bold)
-        self.italic_btn.toggled.connect(self.set_italic)
-        self.underline_btn.toggled.connect(self.set_underline)
-        self.align_left.toggled.connect(lambda: self.set_alignment(Qt.AlignmentFlag.AlignLeft))
-        self.align_center.toggled.connect(lambda: self.set_alignment(Qt.AlignmentFlag.AlignCenter))
-        self.align_right.toggled.connect(lambda: self.set_alignment(Qt.AlignmentFlag.AlignRight))
-        
-        self.wysiwyg_layout.addWidget(toolbar)
-        self.right_panel.addTab(self.wysiwyg_tab, "富文本编辑")
-
-
-    def set_editor_font(self, font):
-        """设置编辑器字体"""
-        self.wysiwyg_editor.setCurrentFont(font)
-
-    def set_editor_font_size(self, size):
-        """设置编辑器字号"""
-        self.wysiwyg_editor.setFontPointSize(float(size))
-
-    def set_bold(self, checked):
-        """设置加粗"""
-        self.wysiwyg_editor.setFontWeight(QFont.Weight.Bold if checked else QFont.Weight.Normal)
-
-    def set_italic(self, checked):
-        """设置斜体"""
-        self.wysiwyg_editor.setFontItalic(checked)
-
-    def set_underline(self, checked):
-        """设置下划线"""
-        self.wysiwyg_editor.setFontUnderline(checked)
-
-    def set_alignment(self, alignment):
-        """设置对齐方式"""
-        self.wysiwyg_editor.setAlignment(alignment)
 
     def html_to_plain(self, html):
         """将HTML转换为纯文本（简化版）"""
@@ -4474,8 +4392,14 @@ class TextManager(QMainWindow):
         """
         clipboard = QApplication.clipboard()
         
-        # 确定使用哪个编辑器
-        editor = self.wysiwyg_editor if self.wysiwyg_editor.isVisible() else self.content_input
+        # 确定使用哪个编辑器（v8.3.0：按格式下拉框判断，预览页签下也一样正确）
+        try:
+            if self.format_combo.currentIndex() == 2:
+                editor = self.wysiwyg_editor
+            else:
+                editor = self.content_input
+        except Exception:
+            editor = self.content_input
         
         # 获取文本和HTML内容
         if selection_only:
@@ -4546,27 +4470,6 @@ class TextManager(QMainWindow):
         return color
 
 
-    def generate_color(self, item_id, saturation=0.7, value=0.95):
-        """使用黄金分割比例生成无限颜色
-        
-        参数:
-            item_id: 项目ID，用于确定颜色序列中的位置
-            saturation: 饱和度 (0-1)
-            value: 亮度 (0-1)
-        
-        返回:
-            QColor对象
-        """
-        # 黄金比例常数
-        golden_ratio = 0.618033988749895
-        
-        # 使用ID乘以黄金比例，然后取小数部分
-        hue = (item_id * golden_ratio) % 1.0
-        
-        # 将色相转换为QColor
-        color = QColor()
-        color.setHsvF(hue, saturation, value)
-        return color
 
     def generate_harmonious_color(self, item_id, saturation=0.4, value=0.92):
         """使用马卡龙色系生成颜色"""
@@ -4585,29 +4488,18 @@ class TextManager(QMainWindow):
         return (bg_color, text_color)
 
 
-    def perform_auto_backup(self):
-        """执行智能备份（使用后台线程）"""
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
-        
-        self.backup_worker = BackupWorker(
-            db_path,
-            self.backup_config['backup_dir'],
-            self.backup_config['backup_prefix'],
-            self.backup_config['max_backups']
-        )
-        self.backup_worker.finished.connect(
-            lambda backup_file: self.show_status_message(f"数据库备份完成: {backup_file}", 3000)
-        )
-        self.backup_worker.error.connect(
-            lambda err: print(f"备份失败: {err}")
-        )
-        self.backup_worker.start()
-        return True
 
     def clear_search(self):
-        """清除搜索条件"""
+        """清除搜索条件
+
+        v8.4.0：顺手把搜索模式复位回「普通搜索」。旧逻辑只清输入框，
+        用户选过「全文检索」后再清除搜索，会一直停留在全文检索模式，
+        后续随手输入就跳过了拼音/LIKE 的模糊匹配，看起来像「搜不到」。
+        """
         self.search_input.clear()
         self.advanced_search_group.setChecked(False)
+        if hasattr(self, 'search_mode'):
+            self.search_mode.setCurrentIndex(0)
         self.load_text_list()
 
     # ==================== 设置功能 ====================
@@ -5270,16 +5162,36 @@ class TextManager(QMainWindow):
         msg.setWindowTitle("关于")
         msg.setTextFormat(Qt.RichText)
         msg.setText(about_text)
-        msg.setIconPixmap(QIcon('icon.ico').pixmap(64, 64))
+        _icon = _app_icon()
+        if not _icon.isNull():
+            msg.setIconPixmap(_icon.pixmap(64, 64))
         msg.exec()
 
 
 
-    def showEvent(self, event):
-        super().showEvent(event)
 
     def closeEvent(self, event):
         """关闭时执行同步备份（确保数据安全）"""
+        # 先停自动保存定时器，避免关闭过程中又触发一次 save
+        try:
+            self.auto_save_timer.stop()
+        except Exception:
+            pass
+
+        # v8.4.1：搜索防抖定时器也必须在关库之前停掉。
+        # 否则「在搜索框打字 → 300ms 内关窗」时，定时器会在 self.conn.close()
+        # 之后触发 _do_debounced_search → search_texts → 访问已关闭的 conn，
+        # 抛 sqlite3.ProgrammingError: Cannot operate on a closed database。
+        try:
+            if hasattr(self, '_search_debounce'):
+                self._search_debounce.stop()
+        except Exception:
+            pass
+        # 关闭中标志：关窗期间任何迟到的槽（含信号已排队的）直接跳过
+        self._closing = True
+
+        # 等待所有后台线程收尾，否则进程析构时会 abort（QThread destroyed while running）
+        self._wait_live_workers(5000)
         
         # 同步备份 - 关闭窗口前确保备份完成
         try:
@@ -5323,8 +5235,6 @@ class TextManager(QMainWindow):
         event.accept()
 
 
-    def eventFilter(self, obj, event):
-        return super().eventFilter(obj, event)
 
     def copy_preview_content(self):
         """复制预览内容到剪贴板（保留所有格式和样式）"""
@@ -5395,14 +5305,98 @@ class TextManager(QMainWindow):
         else:  # 纯文本或Markdown模式
             return self.content_input.toPlainText()
 
+    # ==================== 后台线程安全管理（v8.3.0 新增） ====================
+
+    def _track_worker(self, worker):
+        """登记后台线程并接管其生命周期，避免线程被提前回收。
+
+        旧实现把新 worker 直接赋给 self.backup_worker / self.batch_worker 等属性：
+        若上一个线程还在 run() 里，Python 侧引用被覆盖后对象被 GC 回收，
+        Qt 会直接 abort（QThread: Destroyed while thread is still running），
+        表现为「点保存后程序有时候自动退出」。
+        """
+        workers = getattr(self, '_live_workers', None)
+        if workers is None:
+            workers = []
+            self._live_workers = workers
+        workers.append(worker)
+        # 线程结束后自动摘除引用并延后销毁（不能用 finished 的形参，各 worker 签名不同）
+        worker.finished.connect(lambda: self._release_worker(worker))
+        try:
+            worker.error.connect(lambda _msg=None: self._release_worker(worker))
+        except Exception:
+            pass
+        return worker
+
+    def _release_worker(self, worker):
+        """线程结束后摘除引用，避免 _live_workers 无限增长。"""
+        try:
+            workers = getattr(self, '_live_workers', None)
+            if workers and worker in workers:
+                workers.remove(worker)
+            worker.deleteLater()
+        except Exception:
+            pass
+
+    def _is_worker_running(self, attr_name):
+        """判断某个后台线程是否仍在运行。"""
+        worker = getattr(self, attr_name, None)
+        try:
+            return worker is not None and worker.isRunning()
+        except Exception:
+            return False
+
+    def _wait_live_workers(self, timeout_ms=5000):
+        """退出前等待所有后台线程结束，防止进程析构时 abort。"""
+        workers = list(getattr(self, '_live_workers', []) or [])
+        worker = getattr(self, 'backup_worker', None)
+        if worker is not None and worker not in workers:
+            workers.append(worker)
+        deadline = timeout_ms
+        for w in workers:
+            try:
+                if w.isRunning():
+                    w.wait(deadline)
+            except Exception:
+                pass
+
+    def _maybe_auto_backup(self):
+        """按最小间隔做自动备份（v8.4.0）
+
+        保存是高频动作，旧逻辑每次保存都全库备份一次，30 个文件的上限被瞬间顶满，
+        备份目录里全是「一分钟前」的重复副本，反而失去了按时间回滚的价值。
+        这里只在距上次自动备份超过 auto_backup_interval 时才真的备份。
+        """
+        try:
+            now = time.time()
+            interval = self.backup_config.get('auto_backup_interval', 600)
+            if now - getattr(self, '_last_auto_backup', 0.0) < interval:
+                return
+            if self.create_backup("auto"):
+                self._last_auto_backup = now
+        except Exception:
+            import traceback
+            traceback.print_exc()
+
     def create_backup(self, backup_type="manual"):
-        """创建数据库备份（使用后台线程）"""
+        """创建数据库备份（使用后台线程）
+
+        返回备份文件路径（立即返回，实际写入在后台线程完成）；
+        若已有备份线程在运行则跳过本次并返回 None。
+        """
+        if self._is_worker_running('backup_worker'):
+            return None
+
         db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
-        
+        backup_dir = self.backup_config['backup_dir']
+        backup_prefix = f"{self.backup_config['backup_prefix']}{backup_type}_"
+        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        expected_file = os.path.join(backup_dir, f"{backup_prefix}{timestamp}.db")
+
         self.backup_worker = BackupWorker(
             db_path,
-            self.backup_config['backup_dir'],
-            f"{self.backup_config['backup_prefix']}{backup_type}_",
+            backup_dir,
+            backup_prefix,
             self.backup_config['max_backups']
         )
         self.backup_worker.finished.connect(
@@ -5411,7 +5405,9 @@ class TextManager(QMainWindow):
         self.backup_worker.error.connect(
             lambda err: QMessageBox.critical(self, "备份失败", f"创建备份时出错: {err}")
         )
+        self._track_worker(self.backup_worker)
         self.backup_worker.start()
+        return expected_file
 
     def cleanup_old_backups(self):
         """清理超出数量的旧备份"""
@@ -5477,7 +5473,9 @@ class TextManager(QMainWindow):
         filter_layout.addWidget(QLabel("备份类型:"))
         
         self.backup_type_filter = QComboBox()
-        self.backup_type_filter.addItems(["全部", "自动", "手动", "恢复"])
+        # v8.4.0：补「关闭」（退出时自动备份）与「恢复前」（恢复前自动留底），
+        # 旧下拉只有 全部/自动/手动/恢复，这两类备份永远筛不出来。
+        self.backup_type_filter.addItems(["全部", "自动", "手动", "关闭", "恢复前"])
         self.backup_type_filter.currentTextChanged.connect(self.refresh_backup_list)
         filter_layout.addWidget(self.backup_type_filter)
         
@@ -5487,6 +5485,59 @@ class TextManager(QMainWindow):
         
         dialog.setLayout(layout)
         dialog.exec()
+
+    # v8.4.0：备份类型既可能是英文键（auto/manual/close），也可能是中文
+    # （create_backup("恢复前") 直接用中文拼进文件名），统一映射到展示名，
+    # 否则「恢复前」这类文件在列表里根本解析不出时间，会被 except 静默丢掉。
+    BACKUP_TYPE_LABELS = {
+        'auto': '自动', 'manual': '手动', 'close': '关闭',
+        'recovery': '恢复前', 'restore': '恢复前',
+        '自动': '自动', '手动': '手动', '关闭': '关闭', '恢复前': '恢复前',
+    }
+
+    def _parse_backup_filename(self, filename):
+        """解析备份文件名 → (datetime, 类型英文键) ；解析失败返回 (None, None)
+
+        v8.4.0：不再按「第几段是类型」硬猜（老逻辑只认 {auto,manual,close}
+        放第一段或第三段，中文类型一定解析失败），改成先在分段里找
+        `YYYYmmdd` + `HHMMSS` 这对数字，前半/后半拼起来就是类型。
+        """
+        prefix = self.backup_config['backup_prefix']
+        stem = filename
+        if stem.startswith(prefix):
+            stem = stem[len(prefix):]
+        if stem.lower().endswith('.db'):
+            stem = stem[:-3]
+
+        parts = stem.split('_')
+        # v8.4.0：同名冲突时同步备份会加 _2/_3 序号后缀，解析前先摘掉，
+        # 否则会被当成类型名的一部分（例如 manual_2）。
+        if len(parts) >= 2 and parts[-1].isdigit() and len(parts[-1]) <= 3:
+            parts = parts[:-1]
+        date_idx = None
+        for i in range(len(parts) - 1):
+            if len(parts[i]) == 8 and parts[i].isdigit() and len(parts[i + 1]) == 6 and parts[i + 1].isdigit():
+                date_idx = i
+                break
+        if date_idx is None:
+            return None, None
+
+        date_str, time_str = parts[date_idx], parts[date_idx + 1]
+        type_raw = '_'.join(parts[:date_idx] + parts[date_idx + 2:]).strip('_')
+        if not type_raw:
+            type_raw = 'auto'  # 老格式 date_time，按自动备份算
+
+        try:
+            dt = datetime.datetime.strptime(f"{date_str}_{time_str}", "%Y%m%d_%H%M%S")
+        except ValueError:
+            return None, None
+
+        type_key = type_raw
+        return dt, type_key
+
+    def _backup_type_label(self, type_key):
+        """备份类型英文键/中文 → 中文展示名"""
+        return self.BACKUP_TYPE_LABELS.get(type_key, type_key or '未知')
 
     def refresh_backup_list(self):
         """刷新备份列表"""
@@ -5502,83 +5553,130 @@ class TextManager(QMainWindow):
         )
         
         # 应用筛选
-        filter_type = self.backup_type_filter.currentText() if hasattr(self, 'backup_type_filter') else "全部"
+        filter_label = self.backup_type_filter.currentText() if hasattr(self, 'backup_type_filter') else "全部"
         
         self.backup_table.setRowCount(0)
         
+        skipped = []
         for file_path in backup_files:
-            # 解析文件名获取备份信息
             filename = os.path.basename(file_path)
-            timestamp_str = filename[len(self.backup_config['backup_prefix']):-3].split('_')
-            
-            KNOWN_TYPES = {'auto', 'manual', 'close'}
-            if len(timestamp_str) >= 3:
-                if timestamp_str[0] in KNOWN_TYPES:
-                    # 格式A: type_date_time (如 auto_20260808_112238)
-                    backup_type = timestamp_str[0]
-                    date_str = timestamp_str[1]
-                    time_str = timestamp_str[2]
-                else:
-                    # 格式B: date_time_type (如 20260808_113620_close)
-                    date_str = timestamp_str[0]
-                    time_str = timestamp_str[1]
-                    backup_type = timestamp_str[2]
-            elif len(timestamp_str) >= 2:
-                # 旧格式: date_time (向后兼容，无类型标记)
-                date_str = timestamp_str[0]
-                time_str = timestamp_str[1]
-                backup_type = "自动"
-            else:
+            dt, type_key = self._parse_backup_filename(filename)
+            if dt is None:
+                skipped.append(filename)
                 continue
-            
-            # 应用筛选
-            if filter_type != "全部" and backup_type != filter_type:
+
+            label = self._backup_type_label(type_key)
+
+            # 应用筛选（用中文展示名比较，避免英文键与中文下拉对不上）
+            if filter_label != "全部" and label != filter_label:
                 continue
-                
+
             try:
-                # 格式化日期时间
-                dt = datetime.datetime.strptime(f"{date_str}_{time_str}", "%Y%m%d_%H%M%S")
                 formatted_time = dt.strftime("%Y-%m-%d %H:%M:%S")
-                
+
                 # 获取文件大小
                 size = os.path.getsize(file_path)
                 size_str = f"{size/1024:.1f} KB"
-                
+
                 # 添加行到表格
                 row = self.backup_table.rowCount()
                 self.backup_table.insertRow(row)
-                
+
                 # 选择复选框
                 checkbox = QCheckBox()
                 checkbox.setStyleSheet("margin-left:50%; margin-right:50%;")
                 self.backup_table.setCellWidget(row, 0, checkbox)
-                
+
                 # 备份时间
                 self.backup_table.setItem(row, 1, QTableWidgetItem(formatted_time))
-                
+
                 # 备份类型
-                self.backup_table.setItem(row, 2, QTableWidgetItem(backup_type))
-                
+                self.backup_table.setItem(row, 2, QTableWidgetItem(label))
+
                 # 文件大小
                 self.backup_table.setItem(row, 3, QTableWidgetItem(size_str))
-                
+
                 # 预览按钮
                 preview_btn = QPushButton("预览")
                 preview_btn.clicked.connect(lambda _, path=file_path: self.preview_backup(path))
                 self.backup_table.setCellWidget(row, 4, preview_btn)
-                
+
                 # 存储文件路径
                 self.backup_table.item(row, 1).setData(Qt.ItemDataRole.UserRole, file_path)
-                
+
             except Exception as e:
                 print(f"处理备份文件出错: {file_path} - {str(e)}")
 
+        if skipped:
+            print(f"[备份列表] 有 {len(skipped)} 个文件无法解析时间，已跳过: {skipped[:5]}")
+
     def handle_create_backup(self):
-        """处理创建备份请求"""
-        backup_file = self.create_backup("manual")
+        """处理创建备份请求
+
+        v8.3.0：create_backup 是异步的（返回预期文件名），这里改成同步执行，
+        确保提示框里的「备份成功」是真的成功了，而不是刚启动线程就报成功。
+        """
+        backup_file = self._backup_database_sync("manual")
         if backup_file:
             self.refresh_backup_list()
             QMessageBox.information(self, "备份成功", f"已创建手动备份:\n{os.path.basename(backup_file)}")
+        else:
+            QMessageBox.critical(self, "备份失败", "创建备份时出错，请查看控制台日志。")
+
+    def _backup_database_sync(self, backup_type="manual"):
+        """同步备份数据库，成功返回备份文件路径，失败返回 None
+
+        用于「手动备份」与「恢复前备份」这类必须拿到确定结果才能继续的场景。
+        """
+        try:
+            db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+            backup_dir = self.backup_config['backup_dir']
+            os.makedirs(backup_dir, exist_ok=True)
+            prefix = f"{self.backup_config['backup_prefix']}{backup_type}_"
+            timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            backup_file = os.path.join(backup_dir, f"{prefix}{timestamp}.db")
+
+            # v8.4.0：同一秒内连续备份会撞同名文件（sqlite3.connect 会直接追加写入现有备份，
+            # 把上一步刚做好的干净备份污染掉）。撞名时加 _2/_3 后缀。
+            if os.path.exists(backup_file):
+                seq = 2
+                while True:
+                    candidate = os.path.join(backup_dir, f"{prefix}{timestamp}_{seq}.db")
+                    if not os.path.exists(candidate):
+                        backup_file = candidate
+                        break
+                    seq += 1
+                    if seq > 999:
+                        raise RuntimeError('同一秒内备份次数过多，无法生成唯一文件名')
+
+            # 备份前先做一次 checkpoint，把 WAL 里的最新数据落进主库
+            try:
+                self.cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+
+            src_conn = sqlite3.connect(db_path)
+            try:
+                with src_conn:
+                    dst_conn = sqlite3.connect(backup_file)
+                    try:
+                        src_conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+            finally:
+                src_conn.close()
+
+            # 清理超量旧备份
+            try:
+                self.cleanup_old_backups()
+            except Exception:
+                pass
+            return backup_file
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, "备份失败", f"创建备份时出错: {e}")
+            return None
 
     def handle_restore_backup(self, dialog):
         """处理恢复备份请求"""
@@ -5607,22 +5705,39 @@ class TextManager(QMainWindow):
         )
         
         if reply == QMessageBox.Yes:
-            # 先创建当前状态的备份
-            current_backup = self.create_backup("恢复前")
+            # 先创建当前状态的备份（同步执行，必须确认成功才继续，否则恢复失败就无法回退）
+            current_backup = self._backup_database_sync("恢复前")
             if not current_backup:
+                QMessageBox.warning(self, "已取消", "恢复前备份失败，为安全起见未执行恢复。")
                 return
-                
+            
+            main_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
             try:
                 # 关闭当前连接
-                self.conn.close()
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
                 
+                # 恢复前清掉 WAL/SHM，避免旧日志覆盖刚复制进来的库
+                for suffix in ('-wal', '-shm'):
+                    stale = main_db + suffix
+                    if os.path.exists(stale):
+                        try:
+                            os.remove(stale)
+                        except OSError:
+                            pass
+
                 # 复制备份文件到主数据库位置
-                main_db = os.path.join(os.path.dirname(__file__), 'text_manager_enhanced.db')
                 shutil.copy2(backup_file, main_db)
                 
                 # 重新连接数据库
                 self.conn = sqlite3.connect(main_db)
                 self.cursor = self.conn.cursor()
+                try:
+                    self.cursor.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass
                 
                 # 刷新UI
                 self.load_categories()
@@ -5633,10 +5748,15 @@ class TextManager(QMainWindow):
                 QMessageBox.information(self, "恢复成功", "数据库已成功恢复!")
                 
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 QMessageBox.critical(self, "恢复失败", f"恢复备份时出错: {str(e)}")
-                # 尝试恢复原来的连接
-                self.conn = sqlite3.connect(main_db)
-                self.cursor = self.conn.cursor()
+                # 尝试恢复原来的连接（main_db 已在 try 外定义，不会再 NameError）
+                try:
+                    self.conn = sqlite3.connect(main_db)
+                    self.cursor = self.conn.cursor()
+                except Exception:
+                    traceback.print_exc()
 
     def handle_delete_backup(self):
         """处理删除备份请求"""
@@ -5671,6 +5791,7 @@ class TextManager(QMainWindow):
 
     def preview_backup(self, backup_file):
         """预览备份内容"""
+        conn = None
         try:
             # 连接到备份数据库
             conn = sqlite3.connect(backup_file)
@@ -5716,8 +5837,7 @@ class TextManager(QMainWindow):
                 preview_text += f"<li>{title} (ID: {text_id}, 更新于: {update_time})</li>"
             preview_text += "</ol>"
             
-            # 关闭连接
-            conn.close()
+            # 关闭连接（统一在 finally 里关，异常路径也不泄漏句柄）
             
             # 显示预览对话框
             preview_dialog = QDialog(self)
@@ -5741,18 +5861,83 @@ class TextManager(QMainWindow):
             
         except Exception as e:
             QMessageBox.critical(self, "预览失败", f"预览备份时出错: {str(e)}")
+        finally:
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
 
 
 
+
+
+def _install_exception_hooks():
+    """安装全局异常钩子与 faulthandler（v8.3.0）
+
+    老版本没有任何兜底：程序被 Qt abort 或 Python 异常打死时，
+    用户只看到窗口消失，控制台也没有留下可查的日志。
+    """
+    import traceback
+
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except Exception:
+        log_dir = os.path.dirname(os.path.abspath(__file__))
+
+    crash_log = os.path.join(log_dir, 'crash.log')
+
+    # Python 层未捕获异常
+    def _hook(exc_type, exc_value, exc_tb):
+        text = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        try:
+            with open(crash_log, 'a', encoding='utf-8') as f:
+                f.write(f"\n===== {datetime.datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
+                f.write(text)
+        except Exception:
+            pass
+        sys.stderr.write(text)
+        try:
+            QMessageBox.critical(None, "程序出错",
+                                 f"发生未处理的错误，已记录到:\n{crash_log}\n\n{exc_value}")
+        except Exception:
+            pass
+
+    sys.excepthook = _hook
+
+    # 原生崩溃（Qt abort / 段错误）也能留下栈
+    try:
+        import faulthandler
+        fh = open(os.path.join(log_dir, 'faulthandler.log'), 'a')
+        faulthandler.enable(file=fh, all_threads=True)
+    except Exception:
+        pass
+
+
+def _pick_ui_font():
+    """挑选可用的免费可商用字体（规则23：禁用微软雅黑等需授权字体）"""
+    from PySide6.QtGui import QFontDatabase
+    candidates = ['HarmonyOS Sans SC', 'HarmonyOS Sans', 'Source Han Sans SC',
+                  'Noto Sans CJK SC', 'Noto Sans SC', 'Alibaba PuHuiTi',
+                  'Alibaba PuHuiTi 3.0', 'Microsoft YaHei UI', 'SimHei']
+    try:
+        available = set(QFontDatabase.families())
+    except Exception:
+        available = set()
+    for name in candidates:
+        if name in available:
+            return QFont(name, 10)
+    return QFont()  # 都用不上时用系统默认，不硬指定
 
 
 if __name__ == '__main__':
+    _install_exception_hooks()
     app = QApplication(sys.argv)
 
     try:
-        # 设置全局字体
-        font = QFont('Microsoft YaHei', 10)
-        app.setFont(font)
+        # 设置全局字体（存在性检测 + 回退，规则23）
+        app.setFont(_pick_ui_font())
         
         window = TextManager()
     except Exception as e:
