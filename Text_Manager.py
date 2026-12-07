@@ -8,6 +8,16 @@ import math
 import shutil
 import json
 
+try:
+    import tm_users                      # v8.6.0 多用户模块（与本文件同目录）
+except Exception:                        # 极端情况下（打包漏文件）不影响单库旧模式启动
+    tm_users = None
+
+try:
+    import tm_login                      # v8.6.0 登录/用户管理/迁移对话框
+except Exception:
+    tm_login = None
+
 # 布局类
 from PySide6.QtWidgets import QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout
 # 控件类
@@ -36,7 +46,7 @@ from PySide6.QtGui import QFont, QIcon, QTextCursor, QKeySequence, QPainter, QCo
 
 class ProjectInfo:
     """项目信息元数据（集中管理所有项目相关信息）"""
-    VERSION = "8.5.0"
+    VERSION = "8.6.0"
     BUILD_DATE = "2026-12-07"
     # BUILD_DATE = datetime.now().strftime("%Y-%m-%d")  # 修改为动态获取当前日期
     AUTHOR = "杜玛"
@@ -59,7 +69,11 @@ class ProjectInfo:
         "8.0.0": "升级到 8.0 版本",
         "8.1.0": "设置改为实时自动保存+持久保存（原子写入），避免设置丢失",
         "8.2.0": "增加窗口几何/最大化状态记忆（closeEvent 保存，启动恢复）",
-        "8.3.0": "修复保存后闪退（备份线程覆盖）、预览页签保存清空正文、回收站/导入覆盖其他文本、全文检索失效、手动备份与恢复无反应等 30 余处缺陷"
+        "8.3.0": "修复保存后闪退（备份线程覆盖）、预览页签保存清空正文、回收站/导入覆盖其他文本、全文检索失效、手动备份与恢复无反应等 30 余处缺陷",
+        "8.4.0": "全文索引改为中文逐字切分（修「搜不到中文」）；保存不再每次全库备份；批量导出/恢复备份等多处修复",
+        "8.4.1": "全量静态审计修复：异常槽位吞异常、线程未回收、许可证统一 AGPL-3.0",
+        "8.5.0": "新增模板管理界面（增删改查、从模板插入正文）",
+        "8.6.0": "多用户支持：每用户独立数据库与备份、启动登录（密码可空、记住上次用户与密码）、旧库可迁移到指定用户；左栏改为多标签页，第一页为最常用的文本列表"
     }
     HELP_TEXT = """
 使用说明:
@@ -827,10 +841,39 @@ class TextManager(QMainWindow):
     SIMILAR_TEXT_DISPLAY_COUNT = 0  # 控制显示的相似文章数量，0表示显示全部
 
 
-    def __init__(self):
+    def __init__(self, username=None, user_store=None, base_dir=None):
+        """构造主窗口。
+
+        v8.6.0 多用户：
+            username   当前登录用户名。为 None 时保持旧行为（直接用主程序目录下的
+                       text_manager_enhanced.db），这样 _scaffold 里的回归脚本
+                       不必改动即可继续验证。
+            user_store tm_users.UserStore 实例；传 None 时按用户名临时构造一个。
+            base_dir   主程序根目录（默认取 Text_Manager.py 所在目录）。
+        """
         super().__init__()
+        # ---- v8.6.0：先确定身份与数据库位置，再做任何事 ----
+        self.base_dir = os.path.abspath(base_dir or os.path.dirname(os.path.abspath(__file__)))
+        self.username = (username or '').strip() or None
+        self.user_store = user_store
+        if self.username:
+            if self.user_store is None:
+                # 不能在这里再写一次 import tm_users：那会把 tm_users 变成函数局部名，
+                # 导致本函数前面几处对模块级 tm_users 的引用抛 UnboundLocalError。
+                # 模块顶部已经 try/except 导入过，这里直接用。
+                self.user_store = tm_users.UserStore(self.base_dir)
+            db_path = os.path.join(
+                self.base_dir, 'data', tm_users.slugify(self.username), 'text_manager_enhanced.db'
+            )
+        else:
+            db_path = os.path.join(self.base_dir, 'text_manager_enhanced.db')
+        self.db_path = db_path
+
         # title = f"{self.ABOUT['name']} v{self.ABOUT['version']} (Build {self.ABOUT['build_date']})"
-        self.setWindowTitle(f"{ProjectInfo.NAME} {ProjectInfo.VERSION} (Build: {ProjectInfo.BUILD_DATE})")
+        user_tag = f"  —  {self.username}" if self.username else ""
+        self.setWindowTitle(
+            f"{ProjectInfo.NAME} {ProjectInfo.VERSION} (Build: {ProjectInfo.BUILD_DATE}){user_tag}"
+        )
         # self.setWindowTitle(title)
         self.setWindowIcon(_app_icon())
         
@@ -846,6 +889,12 @@ class TextManager(QMainWindow):
         self._loading_text = False     # 正在把数据库内容灌进编辑器（期间不算改动）
         self._last_auto_backup = 0.0   # 上次自动备份时间戳（time.time()）
         self._closing = False          # v8.4.1：正在关窗，迟到的槽直接跳过
+        # v8.6.0：左栏改成两页后，分类/标签筛选被挪到第 2 页，
+        # 需要记住「当前生效的筛选条件」才能在第 1 页给出提示条。
+        self._loading_filter = False   # 正在程序化改动筛选控件（期间不触发重查）
+        self._current_filter_tag = None
+        self._current_filter_category = None
+        self._current_filter_category_name = ''
         
         # 初始化数据库和UI
         self.init_db()       # 现在包含版本检查和升级
@@ -869,6 +918,9 @@ class TextManager(QMainWindow):
         self.load_tags()
         self.load_text_list()
         self.load_search_history()
+
+        # v8.6.0：恢复左栏停在哪一页（必须在 settings 加载之后）
+        self._restore_left_tab()
         
         # 自动保存定时器（使用用户配置的时间间隔，默认30秒）
         self.auto_save_timer = QTimer()
@@ -877,14 +929,21 @@ class TextManager(QMainWindow):
         self.auto_save_timer.start(auto_save_interval)
 
         # 备份配置
-        self.backup_config = {
-            'max_backups': 30,  # 最大备份数量
-            'backup_dir': os.path.join(os.path.dirname(__file__), 'backups'),
-            'backup_prefix': 'text_manager_backup_',
-            # v8.4.0：自动备份最小间隔（秒）。保存时不再每次都全库备份，
-            # 只有距上次自动备份超过该间隔才备一份，手动保存也不再触发自动备份。
-            'auto_backup_interval': 600,
-        }
+        # v8.6.0：备份跟着用户走，各用户备份互不干扰（多用户前是所有用户共用一个 backups/）
+        if self.username:
+            self.backup_config = {
+                'max_backups': 30,
+                'backup_dir': os.path.join(os.path.dirname(self.db_path), 'backups'),
+                'backup_prefix': 'text_manager_backup_',
+                'auto_backup_interval': 600,
+            }
+        else:
+            self.backup_config = {
+                'max_backups': 30,
+                'backup_dir': os.path.join(self.base_dir, 'backups'),
+                'backup_prefix': 'text_manager_backup_',
+                'auto_backup_interval': 600,
+            }
         
         # 确保备份目录存在
         os.makedirs(self.backup_config['backup_dir'], exist_ok=True)
@@ -892,11 +951,15 @@ class TextManager(QMainWindow):
 
 
     def init_db(self):
-        """初始化数据库并检查升级"""
-        # v8.3.0：固定用主程序所在目录，不再依赖启动时的 cwd，
-        # 否则从别的目录启动会在那儿新建一个空库（看起来像「文本全没了」）。
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
-        self.db_path = db_path
+        """初始化数据库并检查升级
+
+        v8.6.0：不再在这里拼路径。路径已在 __init__ 里按「当前用户」决定好并存入
+        self.db_path（多用户＝每用户一个独立库文件），这里只负责打开与升级。
+        """
+        db_path = self.db_path
+        # 多用户模式下用户目录可能还没建出来（首次登录的新用户）
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        os.makedirs(db_dir, exist_ok=True)
         self.conn = sqlite3.connect(db_path)
         self.cursor = self.conn.cursor()
         
@@ -972,7 +1035,9 @@ class TextManager(QMainWindow):
             if is_plain_table:
                 # 重建前先做一次安全备份（万一用户想找回原来的索引表数据）
                 try:
-                    backup_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'backups')
+                    # v8.6.0：备份目录跟着数据库走。旧单库模式=主目录/backups，
+                    # 多用户模式=data/<用户>/backups，两边都是 dirname(db_path)/backups。
+                    backup_dir = os.path.join(os.path.dirname(os.path.abspath(self.db_path)), 'backups')
                     os.makedirs(backup_dir, exist_ok=True)
                     timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
                     safety_file = os.path.join(backup_dir, f"before_fts_rebuild_{timestamp}.db")
@@ -1219,27 +1284,98 @@ class TextManager(QMainWindow):
         self.main_widget.setLayout(self.main_layout)
         
         # 左侧面板 (分类树+文本列表)
+        # v8.6.0：左栏由「一根竖向长条」改成两页标签，第一页放最常用的
+        # 搜索框 + 文本列表 + 批量操作（用户明确要求这一页在最前面），
+        # 第二页放分类树 / 高级搜索 / 标签筛选 / 搜索历史这些「改筛选条件」用的东西。
+        # 这样日常「找一篇、点开、看」不用再在一堆筛选控件间滚动。
         self.left_panel = QWidget()
         self.left_layout = QVBoxLayout()
         self.left_panel.setLayout(self.left_layout)
-        
-        # 视图切换按钮（使用特殊状态色）
+        self.left_layout.setContentsMargins(0, 0, 0, 0)
+        self.left_layout.setSpacing(6)
+
+        # 视图切换按钮（使用特殊状态色）：留在两页之上，回收站/正常视图与页面无关
         self.view_toggle_btn = QPushButton("切换到回收站")
         self.view_toggle_btn.setProperty("class", "view-toggle-action")  # 添加专属类名
         self.view_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.view_toggle_btn.clicked.connect(self.toggle_view)
         self.left_layout.addWidget(self.view_toggle_btn)
-        
+
+        self.left_tabs = QTabWidget()
+        self.left_tabs.setDocumentMode(True)
+        self.left_layout.addWidget(self.left_tabs, 1)
+
+        # ---------------- 第 1 页：文本列表（最常用） ----------------
+        self.list_page = QWidget()
+        list_page_layout = QVBoxLayout(self.list_page)
+        list_page_layout.setContentsMargins(6, 6, 6, 6)
+        list_page_layout.setSpacing(6)
+
+        # 搜索区域（提到第 1 页最上面，边打边筛）
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText('搜索标题/内容/拼音首字母...')
+        self.search_input.setClearButtonEnabled(True)
+        # v8.3.0：改为防抖触发。原来直接连 search_texts，每敲一个字就写一条搜索历史
+        # 且全表 LIKE 一次，大库会明显卡顿（实测输入 4 个字＝4 条历史、4 次全表搜索）。
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(300)
+        self._search_debounce.timeout.connect(self._do_debounced_search)
+        self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.returnPressed.connect(lambda: self.search_texts(record_history=True))
+        list_page_layout.addWidget(self.search_input)
+
+        # 当前筛选条件提示（点分类/标签后能一眼看出「现在看到的不是全部」）
+        self.filter_hint_label = QLabel('')
+        self.filter_hint_label.setStyleSheet('color:#666;font-size:12px;')
+        self.filter_hint_label.setVisible(False)
+        list_page_layout.addWidget(self.filter_hint_label)
+
+        # 文本列表
+        self.text_list = QListWidget()
+        self.text_list.itemClicked.connect(self.load_text)
+        list_page_layout.addWidget(self.text_list, 1)
+
+        # 批量操作按钮（使用特殊操作色）
+        self.batch_btn = QPushButton(QIcon.fromTheme('system-run'), "批量操作")
+        self.batch_btn.setProperty("class", "batch-action")  # 添加专属类名
+        self.batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_btn.clicked.connect(self.show_batch_operations)
+        list_page_layout.addWidget(self.batch_btn)
+
+        self.left_tabs.addTab(self.list_page, "文本列表")
+
+        # ---------------- 第 2 页：筛选与分类 ----------------
+        self.filter_page = QWidget()
+        filter_page_layout = QVBoxLayout(self.filter_page)
+        filter_page_layout.setContentsMargins(6, 6, 6, 6)
+        filter_page_layout.setSpacing(6)
+
         # 分类树
         self.category_tree = QTreeWidget()
         self.category_tree.setHeaderLabel('分类')
         self.category_tree.itemClicked.connect(self.filter_by_category)
-        self.left_layout.addWidget(self.category_tree)
-        
+        filter_page_layout.addWidget(self.category_tree, 1)
+
+        # 标签云
+        self.tag_cloud = QComboBox()
+        self.tag_cloud.setEditable(True)
+        self.tag_cloud.setPlaceholderText("选择或输入标签...")
+        self.tag_cloud.currentTextChanged.connect(self.filter_by_tag)
+        filter_page_layout.addWidget(QLabel('标签筛选:'))
+        filter_page_layout.addWidget(self.tag_cloud)
+
+        # 搜索历史
+        self.search_history_combo = QComboBox()
+        self.search_history_combo.setPlaceholderText("搜索历史...")
+        self.search_history_combo.currentTextChanged.connect(self.apply_search_history)
+        filter_page_layout.addWidget(QLabel('搜索历史:'))
+        filter_page_layout.addWidget(self.search_history_combo)
+
         # 高级搜索组
         self.advanced_search_group = QGroupBox("高级搜索")
         self.advanced_search_layout = QVBoxLayout()
-        
+
         # 日期范围搜索
         self.date_search_layout = QHBoxLayout()
         self.date_from = QDateEdit()
@@ -1251,7 +1387,7 @@ class TextManager(QMainWindow):
         self.date_search_layout.addWidget(QLabel("到:"))
         self.date_search_layout.addWidget(self.date_to)
         self.advanced_search_layout.addLayout(self.date_search_layout)
-        
+
         # 字数范围
         self.word_count_layout = QHBoxLayout()
         self.word_count_min = QSpinBox()
@@ -1264,56 +1400,23 @@ class TextManager(QMainWindow):
         self.word_count_layout.addWidget(QLabel("-"))
         self.word_count_layout.addWidget(self.word_count_max)
         self.advanced_search_layout.addLayout(self.word_count_layout)
-        
+
         # 搜索模式
         self.search_mode = QComboBox()
         self.search_mode.addItems(["普通搜索", "全文检索"])
         self.advanced_search_layout.addWidget(self.search_mode)
-        
+
         self.advanced_search_group.setLayout(self.advanced_search_layout)
         self.advanced_search_group.setCheckable(True)
         self.advanced_search_group.setChecked(False)
-        self.left_layout.addWidget(self.advanced_search_group)
-        
-        # 标签云
-        self.tag_cloud = QComboBox()
-        self.tag_cloud.setEditable(True)
-        self.tag_cloud.setPlaceholderText("选择或输入标签...")
-        self.tag_cloud.currentTextChanged.connect(self.filter_by_tag)
-        self.left_layout.addWidget(QLabel('标签筛选:'))
-        self.left_layout.addWidget(self.tag_cloud)
-        
-        # 搜索历史
-        self.search_history_combo = QComboBox()
-        self.search_history_combo.setPlaceholderText("搜索历史...")
-        self.search_history_combo.currentTextChanged.connect(self.apply_search_history)
-        self.left_layout.addWidget(QLabel('搜索历史:'))
-        self.left_layout.addWidget(self.search_history_combo)
-        
-        # 搜索区域
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText('搜索标题/内容/拼音首字母...')
-        # v8.3.0：改为防抖触发。原来直接连 search_texts，每敲一个字就写一条搜索历史
-        # 且全表 LIKE 一次，大库会明显卡顿（实测输入 4 个字＝4 条历史、4 次全表搜索）。
-        self._search_debounce = QTimer(self)
-        self._search_debounce.setSingleShot(True)
-        self._search_debounce.setInterval(300)
-        self._search_debounce.timeout.connect(self._do_debounced_search)
-        self.search_input.textChanged.connect(self._on_search_text_changed)
-        self.search_input.returnPressed.connect(lambda: self.search_texts(record_history=True))
-        self.left_layout.addWidget(self.search_input)
-        
-        # 文本列表
-        self.text_list = QListWidget()
-        self.text_list.itemClicked.connect(self.load_text)
-        self.left_layout.addWidget(self.text_list)
-        
-        # 批量操作按钮（使用特殊操作色）
-        self.batch_btn = QPushButton(QIcon.fromTheme('system-run'), "批量操作")
-        self.batch_btn.setProperty("class", "batch-action")  # 添加专属类名
-        self.batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.batch_btn.clicked.connect(self.show_batch_operations)
-        self.left_layout.addWidget(self.batch_btn)
+        filter_page_layout.addWidget(self.advanced_search_group)
+
+        self.left_tabs.addTab(self.filter_page, "分类筛选")
+
+        # 记住上次停在哪一页（默认第 1 页文本列表）
+        self._left_tab_restored = False
+        # 切换页签时实时落盘，下次启动回到同一页（设置实时自动保存约定）
+        self.left_tabs.currentChanged.connect(self._on_left_tab_changed)
 
         
         # 右侧面板 (编辑区)
@@ -1545,7 +1648,7 @@ class TextManager(QMainWindow):
         dialog.setLayout(layout)
 
         # ---- 启动后台分析线程 ----
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
         self.analysis_worker = AnalysisWorker(content, self.current_id, db_path)
         
         # 存储相似文本数据以备show_similarity_detail使用
@@ -2243,6 +2346,7 @@ class TextManager(QMainWindow):
             self.btn_restore.setVisible(False)
             self.btn_delete.setText("删除")
         
+        self._update_filter_hint()
         self.load_text_list()
 
     def show_batch_operations(self):
@@ -2338,7 +2442,7 @@ class TextManager(QMainWindow):
             
         export_format = self.export_format_combo.currentText()
         text_ids = [item.data(Qt.ItemDataRole.UserRole) for item in selected_items]
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
         
         # 禁用对话框按钮防止重复操作
         dialog.setEnabled(False)
@@ -2383,7 +2487,7 @@ class TextManager(QMainWindow):
             
         category_id = self.batch_category_combo.currentData()
         text_ids = [item.data(Qt.ItemDataRole.UserRole) for item in selected_items]
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
         
         dialog.setEnabled(False)
         self.show_status_message("正在后台更新分类...", 0)
@@ -2416,7 +2520,7 @@ class TextManager(QMainWindow):
             return
             
         text_ids = [item.data(Qt.ItemDataRole.UserRole) for item in selected_items]
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
         
         dialog.setEnabled(False)
         self.show_status_message("正在后台添加标签...", 0)
@@ -3438,24 +3542,113 @@ class TextManager(QMainWindow):
             
             self.text_list.addItem(item)
 
+    def _update_filter_hint(self):
+        """更新第 1 页顶部的「当前筛选条件」提示
+
+        v8.6.0：左栏拆成两页后，分类树和标签筛选被挪到了第 2 页。
+        用户在那一页点了个分类再切回第 1 页时，列表其实已经被筛过了，
+        但页面上看不出任何痕迹 —— 这正是「明明有这条文本却搜不到」的典型错觉。
+        这里把生效中的条件显式写在第 1 页，并提示可以一键清除。
+        """
+        if not hasattr(self, 'filter_hint_label'):
+            return
+        parts = []
+        cat_id = getattr(self, '_current_filter_category', None)
+        if cat_id is not None:
+            name = getattr(self, '_current_filter_category_name', '') or f'ID {cat_id}'
+            parts.append(f'分类：{name}')
+        tag = getattr(self, '_current_filter_tag', None)
+        if tag:
+            parts.append(f'标签：{tag}')
+        mode = getattr(self, 'current_view', 'normal')
+        if mode == 'recycle_bin':
+            parts.append('视图：回收站')
+        if parts:
+            self.filter_hint_label.setText('当前筛选 → ' + '；'.join(parts) + '（可点「搜索」菜单 → 清除搜索条件）')
+            self.filter_hint_label.setVisible(True)
+        else:
+            self.filter_hint_label.setText('')
+            self.filter_hint_label.setVisible(False)
+
     def filter_by_category(self, item):
         """按分类筛选文本 - 显示选中分类+未分类的内容
 
         v8.4.0：改为复用 load_text_list。旧实现自己拼了一条 SELECT，
         结果：① 列表项没有背景色/前景色（和默认列表长得不一样）；
         ② 搜索框里的关键词、点中的标签全被无视；③ 排序逻辑各写一份易走样。
+        v8.6.0：记录当前分类并写进第 1 页提示条；筛完自动切回第 1 页看结果。
         """
         category_id = item.data(0, Qt.ItemDataRole.UserRole)
+        self._current_filter_category = category_id
+        self._current_filter_category_name = item.text(0)
+        self._current_filter_tag = getattr(self, '_current_filter_tag', None)
         search_query = self.search_input.text().strip() if hasattr(self, 'search_input') else None
+        self._update_filter_hint()
         self.load_text_list(category_id=category_id,
+                            tag_name=self._current_filter_tag,
                             search_query=search_query or None,
                             include_uncategorized=True)
+        self._goto_list_page()
 
 
     def filter_by_tag(self, tag_name):
-        """按标签筛选文本"""
-        if tag_name:
-            self.load_text_list(tag_name=tag_name)
+        """按标签筛选文本
+
+        v8.6.0：顺手修掉老毛病 —— 旧实现只传 tag_name，
+        把搜索框里的关键词丢了（用户以为「在已搜结果里按标签再筛」，
+        实际是「丢掉关键词重搜一遍标签」）；并且编辑框 setText 时
+        也会触发本槽，导致每敲一个字就重查一次，这里用 _loading_filter 挡住。
+        """
+        if getattr(self, '_loading_filter', False):
+            return
+        tag_name = (tag_name or '').strip()
+        if not tag_name:
+            return
+        self._current_filter_tag = tag_name
+        search_query = self.search_input.text().strip() if hasattr(self, 'search_input') else None
+        self._update_filter_hint()
+        self.load_text_list(category_id=getattr(self, '_current_filter_category', None),
+                            tag_name=tag_name,
+                            search_query=search_query or None,
+                            include_uncategorized=bool(getattr(self, '_current_filter_category', None)))
+        self._goto_list_page()
+
+    def _goto_list_page(self):
+        """切回左栏第 1 页（文本列表）"""
+        try:
+            if hasattr(self, 'left_tabs') and self.left_tabs.count() > 0:
+                self.left_tabs.setCurrentIndex(0)
+        except Exception:
+            pass
+
+    def _on_left_tab_changed(self, index):
+        """左栏页签切换 → 记录到设置（实时保存，重启后回到同一页）"""
+        if getattr(self, '_left_tab_restored', False) is False:
+            # 首次恢复几何时也会触发一次 currentChanged，此时 settings 可能还没加载好
+            if not hasattr(self, 'settings'):
+                return
+        try:
+            if not hasattr(self, 'settings') or not isinstance(self.settings, dict):
+                return
+            self.settings['left_tab_index'] = int(index)
+            self.save_settings()
+        except Exception:
+            pass
+
+    def _restore_left_tab(self):
+        """启动时恢复左栏页签（默认第 1 页：文本列表 —— 用户明确要求它排第一）"""
+        try:
+            idx = int(self.settings.get('left_tab_index', 0) or 0)
+        except Exception:
+            idx = 0
+        if not hasattr(self, 'left_tabs'):
+            return
+        if idx < 0 or idx >= self.left_tabs.count():
+            idx = 0
+        self.left_tabs.blockSignals(True)
+        self.left_tabs.setCurrentIndex(idx)
+        self.left_tabs.blockSignals(False)
+        self._left_tab_restored = True
 
     def get_pinyin_query(self, text):
         """将中文转换为拼音首字母查询字符串"""
@@ -3746,7 +3939,7 @@ class TextManager(QMainWindow):
             QMessageBox.information(self, "请稍后", "上一次数据库优化还没结束，请稍候再试。")
             return
 
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
         self.show_status_message("正在后台优化数据库...", 0)
 
         self.optimize_worker = DatabaseOptimizeWorker(db_path)
@@ -4599,6 +4792,29 @@ class TextManager(QMainWindow):
         settings_action.triggered.connect(self.show_settings_dialog)
         tools_menu.addAction(settings_action)
 
+        # 用户菜单（v8.6.0 新增）
+        user_menu = menubar.addMenu('用户')
+
+        switch_user_action = QAction('切换用户...', self)
+        switch_user_action.triggered.connect(self.switch_user)
+        user_menu.addAction(switch_user_action)
+
+        manage_users_action = QAction('用户管理...', self)
+        manage_users_action.triggered.connect(self.manage_users)
+        user_menu.addAction(manage_users_action)
+
+        user_menu.addSeparator()
+
+        migrate_action = QAction('把旧数据库迁移到用户...', self)
+        migrate_action.triggered.connect(self.migrate_legacy_db)
+        user_menu.addAction(migrate_action)
+
+        user_menu.addSeparator()
+
+        current_user_action = QAction(f'当前用户：{self.username or "（未登录）"}', self)
+        current_user_action.setEnabled(False)
+        user_menu.addAction(current_user_action)
+
         # 帮助菜单
         help_menu = menubar.addMenu('帮助')
         about_action = QAction('关于', self)
@@ -4775,18 +4991,38 @@ class TextManager(QMainWindow):
         v8.4.0：顺手把搜索模式复位回「普通搜索」。旧逻辑只清输入框，
         用户选过「全文检索」后再清除搜索，会一直停留在全文检索模式，
         后续随手输入就跳过了拼音/LIKE 的模糊匹配，看起来像「搜不到」。
+        v8.6.0：同时清掉标签筛选、分类筛选与左栏提示条，并回到第 1 页。
+        否则「清了搜索」之后列表仍被看不见的标签条件卡着，看着像搜索失效。
         """
-        self.search_input.clear()
-        self.advanced_search_group.setChecked(False)
-        if hasattr(self, 'search_mode'):
-            self.search_mode.setCurrentIndex(0)
+        self._loading_filter = True
+        try:
+            self.search_input.clear()
+            self.advanced_search_group.setChecked(False)
+            if hasattr(self, 'search_mode'):
+                self.search_mode.setCurrentIndex(0)
+            if hasattr(self, 'tag_cloud'):
+                self.tag_cloud.setCurrentText('')
+        finally:
+            self._loading_filter = False
+        self._current_filter_tag = None
+        self._current_filter_category = None
+        if hasattr(self, 'category_tree'):
+            self.category_tree.clearSelection()
+            self.category_tree.setCurrentItem(None)
+        self._update_filter_hint()
         self.load_text_list()
 
     # ==================== 设置功能 ====================
 
     def get_settings_path(self):
-        """获取设置文件路径（保存在程序当前目录下的 settings 子目录）"""
-        settings_dir = os.path.join(os.path.dirname(__file__), 'settings')
+        """获取设置文件路径（保存在程序当前目录下的 settings 子目录）
+
+        v8.6.0：settings 目录改为跟随 self.base_dir（默认就是主程序目录）。
+        界面偏好（主题/排序/自动保存间隔/窗口几何）属于「本机这台机器」的偏好，
+        不随用户走 —— 各用户共用一个 app_settings.json，切换用户后界面手感一致；
+        真正属于数据的东西（文本、分类、标签）由每个用户各自的数据库文件隔开。
+        """
+        settings_dir = os.path.join(getattr(self, 'base_dir', os.path.dirname(os.path.abspath(__file__))), 'settings')
         os.makedirs(settings_dir, exist_ok=True)
         return os.path.join(settings_dir, 'app_settings.json')
 
@@ -4798,6 +5034,7 @@ class TextManager(QMainWindow):
             'theme': 'macaron',  # 默认马卡龙色系
             'window_geometry': '',  # 窗口几何（base64，closeEvent 保存）
             'window_maximized': False,  # 窗口是否最大化（closeEvent 保存）
+            'left_tab_index': 0,  # v8.6.0：左栏停在第几页（0=文本列表，1=分类筛选）
         }
         try:
             settings_path = self.get_settings_path()
@@ -5450,6 +5687,133 @@ class TextManager(QMainWindow):
 
 
 
+    # ==================== 用户管理（v8.6.0） ====================
+
+    def _reload_after_switch(self):
+        """切换用户/迁移库之后，把所有界面数据重新灌一遍
+
+        数据库连接已经指向新文件，但列表还停在旧用户的内容上 —— 必须逐项重载。
+        """
+        try:
+            self.load_categories()
+            self.load_tags()
+            self.load_search_history()
+            self._current_filter_tag = None
+            self._current_filter_category = None
+            self._current_filter_category_name = ''
+            self._update_filter_hint()
+            self.load_text_list()
+            self.current_id = None
+            try:
+                self.title_input.clear()
+                self.content_input.clear()
+            except Exception:
+                pass
+        except Exception as e:
+            print(f"[用户] 切换后重载失败: {e}")
+
+    def _reopen_db(self, new_db_path):
+        """关掉当前数据库连接，切换到新库并重连（用于迁移完成后就地生效）"""
+        try:
+            self.cursor.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        for suffix in ('-wal', '-shm'):
+            try:
+                p = new_db_path + suffix
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        self.db_path = new_db_path
+        self.conn = sqlite3.connect(new_db_path)
+        self.cursor = self.conn.cursor()
+        self.cursor.execute("PRAGMA journal_mode=WAL")
+        self.conn.commit()
+
+    def switch_user(self):
+        """切换用户（重开一窗口，等价于退出后重新登录）"""
+        if tm_users is None:
+            QMessageBox.warning(self, '不可用', '多用户模块 tm_users 未能加载，无法切换用户。')
+            return
+        if not self._confirm_discard_changes():
+            return
+        store = self.user_store or tm_users.UserStore(self.base_dir)
+        dlg = tm_login.LoginDialog(store, self)
+        dlg.setWindowTitle('切换用户')
+        if not dlg.exec() or not dlg.username:
+            return
+        if dlg.username == self.username:
+            self.show_status_message(f'当前已是用户「{self.username}」', 2000)
+            return
+        # 交给 main 的循环重新开窗（不在同一个实例里换库，避免大量状态残留）
+        self._switch_to_user = dlg.username
+        self.close()
+
+    def manage_users(self):
+        """打开用户管理对话框"""
+        if tm_users is None:
+            QMessageBox.warning(self, '不可用', '多用户模块 tm_users 未能加载。')
+            return
+        store = self.user_store or tm_users.UserStore(self.base_dir)
+        dlg = tm_login.UserManagerDialog(store, self.username, self)
+        dlg.exec()
+        target = getattr(dlg, 'switch_to', '')
+        if target and target != self.username:
+            if not self._confirm_discard_changes():
+                return
+            self._switch_to_user = target
+            self.close()
+
+    def migrate_legacy_db(self):
+        """把主程序目录下的旧数据库（单用户时代的 text_manager_enhanced.db）迁移给某个用户"""
+        if tm_users is None:
+            QMessageBox.warning(self, '不可用', '多用户模块 tm_users 未能加载。')
+            return
+        store = self.user_store or tm_users.UserStore(self.base_dir)
+        info = tm_users.legacy_db_info(self.base_dir)
+        if not info.get('ok'):
+            QMessageBox.information(
+                self, '无需迁移',
+                f'没有找到可迁移的旧数据库。\n\n'
+                f'检查路径：{info.get("path")}\n'
+                f'原因：{info.get("error") or "文件不存在"}'
+            )
+            return
+        dlg = tm_login.MigrateDialog(store, info, self)
+        dlg.exec()
+        target = dlg.chosen_user
+        if not target:
+            return
+        if not self._confirm_discard_changes():
+            return
+        self._switch_to_user = target
+        self.close()
+
+    def _confirm_discard_changes(self):
+        """切换用户前确认未保存的改动"""
+        if not getattr(self, '_dirty', False):
+            return True
+        reply = QMessageBox.question(
+            self, '还有未保存的改动',
+            '当前文本有未保存的修改，切换用户会丢失这些改动。\n\n要保存后再切换吗？',
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save
+        )
+        if reply == QMessageBox.StandardButton.Cancel:
+            return False
+        if reply == QMessageBox.StandardButton.Save:
+            try:
+                self.save_text()
+            except Exception as e:
+                QMessageBox.critical(self, '保存失败', f'保存失败，已取消切换：{e}')
+                return False
+        return True
+
     def closeEvent(self, event):
         """关闭时执行同步备份（确保数据安全）"""
         # 先停自动保存定时器，避免关闭过程中又触发一次 save
@@ -5667,7 +6031,7 @@ class TextManager(QMainWindow):
         if self._is_worker_running('backup_worker'):
             return None
 
-        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+        db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
         backup_dir = self.backup_config['backup_dir']
         backup_prefix = f"{self.backup_config['backup_prefix']}{backup_type}_"
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -5909,7 +6273,7 @@ class TextManager(QMainWindow):
         用于「手动备份」与「恢复前备份」这类必须拿到确定结果才能继续的场景。
         """
         try:
-            db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+            db_path = self.db_path  # v8.6.0：跟着当前用户走，不再硬编码主目录
             backup_dir = self.backup_config['backup_dir']
             os.makedirs(backup_dir, exist_ok=True)
             prefix = f"{self.backup_config['backup_prefix']}{backup_type}_"
@@ -5991,7 +6355,7 @@ class TextManager(QMainWindow):
                 QMessageBox.warning(self, "已取消", "恢复前备份失败，为安全起见未执行恢复。")
                 return
             
-            main_db = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'text_manager_enhanced.db')
+            main_db = self.db_path  # v8.6.0：恢复目标是当前用户的库
             try:
                 # 关闭当前连接
                 try:
@@ -6211,25 +6575,71 @@ def _pick_ui_font():
     return QFont()  # 都用不上时用系统默认，不硬指定
 
 
-if __name__ == '__main__':
+def main():
+    """程序主入口（v8.6.0：先登录，再按用户打开自己的数据库）
+
+    多用户的做法是「每用户一个独立数据库文件」：
+        <主程序目录>/data/<用户名slug>/text_manager_enhanced.db
+    这样 v8.5.0 及以前写下的每一条 SQL（全文 142 处 self.cursor，全都不带用户条件）
+    一个字都不用改，隔离由文件边界保证，不会出现「漏改一处就串到别人数据」。
+    账号本身（用户名 + 加盐哈希）存在 settings/users.json，密码可空。
+    """
     _install_exception_hooks()
     app = QApplication(sys.argv)
 
+    # 设置全局字体（存在性检测 + 回退，规则23）
     try:
-        # 设置全局字体（存在性检测 + 回退，规则23）
         app.setFont(_pick_ui_font())
-        
-        window = TextManager()
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+    except Exception:
+        pass
 
-    # 按设置恢复最大化状态（设置实时自动保存约定，v8.2.0）
-    if getattr(window, '_start_maximized', False):
-        window.showMaximized()
-    else:
-        window.show()
+    base_dir = os.path.dirname(os.path.abspath(__file__))
 
-    sys.exit(app.exec())
+    # 多用户模块缺失时退回旧单库模式，保证程序仍能打开
+    if tm_users is None or tm_login is None:
+        window = TextManager(base_dir=base_dir)
+        if getattr(window, '_start_maximized', False):
+            window.showMaximized()
+        else:
+            window.show()
+        return app.exec()
+
+    store = tm_users.UserStore(base_dir)
+
+    # ---- 登录 ----
+    username = tm_login.run_login_flow()
+    if not username:
+        return 0
+
+    # ---- 旧库迁移（仅在主程序目录下还存在单用户时代的库时才会问）----
+    migrated_user = tm_login.maybe_run_migration(store)
+    if migrated_user:
+        username = migrated_user
+
+    switch_target = None
+    while True:
+        try:
+            window = TextManager(username=username, user_store=store, base_dir=base_dir)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            return 1
+
+        if getattr(window, '_start_maximized', False):
+            window.showMaximized()
+        else:
+            window.show()
+
+        app.exec()
+
+        # 「用户」菜单里点了切换用户/用户管理→切换：不开新进程，直接再开一窗
+        switch_target = getattr(window, '_switch_to_user', None)
+        if not switch_target:
+            break
+        username = switch_target
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
     

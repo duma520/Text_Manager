@@ -38,6 +38,10 @@ temp/
 temp_file/
 backups/
 thumbs/
+# v8.6.0 多用户：每用户独立数据库目录 + 账号文件（含密码哈希，绝不入库）
+data/
+users.json
+*.migrated-*
 
 # ---- 本地备份快照（回滚用，不入库）----
 _backup_before_*.py

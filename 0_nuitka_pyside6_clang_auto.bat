@@ -29,6 +29,8 @@ if not exist "%PY_SITE%\jieba\dict.txt" (
     --include-data-files=icon.ico=icon.ico ^
     --include-module=pypinyin ^
     --include-data-dir="%PY_SITE%\pypinyin"=pypinyin ^
+    --include-module=tm_users ^
+    --include-module=tm_login ^
     --include-package=jieba ^
     --include-data-files="%PY_SITE%\jieba\dict.txt"=jieba/dict.txt ^
     --include-data-files="%PY_SITE%\jieba\analyse\idf.txt"=jieba/analyse/idf.txt ^
